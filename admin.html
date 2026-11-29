@@ -633,10 +633,23 @@
             try {
                 const backup = { version: 1, exportedAt: new Date().toISOString(), type };
                 if (type === 'full' || type === 'blog') {
-                    const postsRes = await fetch(API_BASE + '/blog/posts', { headers: { 'Authorization': 'Bearer ' + ANON_KEY } });
+                    const postsRes = await fetch(API_BASE + '/blog/posts?summary=1', { headers: { 'Authorization': 'Bearer ' + ANON_KEY } });
                     const postsData = await postsRes.json();
-                    const posts = (postsData.success && postsData.posts) ? postsData.posts : [];
-                    backup.blogPosts = posts;
+                    if (!postsRes.ok || !postsData.success || !Array.isArray(postsData.posts)) {
+                        throw new Error(postsData.error || 'Failed to fetch blog list');
+                    }
+                    const posts = postsData.posts;
+                    const fullPosts = [];
+                    for (const p of posts) {
+                        if (!p.slug) throw new Error('Blog list row is missing a slug');
+                        const one = await fetch(API_BASE + '/blog/posts/' + encodeURIComponent(p.slug), { headers: { 'Authorization': 'Bearer ' + ANON_KEY } });
+                        const oneData = await one.json().catch(function () { return {}; });
+                        if (!one.ok || !oneData.success || !oneData.post) {
+                            throw new Error('Failed to fetch full article ' + p.slug);
+                        }
+                        fullPosts.push(oneData.post);
+                    }
+                    backup.blogPosts = fullPosts;
                     backup.blogHistory = {};
                     for (const p of posts) {
                         if (p.slug) {
