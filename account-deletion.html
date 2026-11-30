@@ -6,12 +6,9 @@
   <meta name="robots" content="index,follow">
   <link rel="canonical" href="https://skister.app/account-deletion.html">
   <title>Skister — Delete your account</title>
-  <link rel="icon" href="/favicon.ico?v=20261011" sizes="any">
-  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=20261011">
-  <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=20261011">
-  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261011">
+  <link rel="icon" href="favicon.ico" sizes="any">
   <style>
-    :root { --green: #00AF64; --bg: #0a0a0a; --text: #fff; --muted: #b0b0b0; }
+    :root { --green: #228B22; --bg: #0a0a0a; --text: #fff; --muted: #b0b0b0; }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -60,8 +57,17 @@
     <li>Device push tokens and in-app notifications for your account</li>
     <li>Invitations, follows/blocks, and similar network links tied to your account</li>
     <li>Private tool calculation history and similar per-user records</li>
-    <li>Subscription records we store for Premium entitlement (store billing remains with Apple/Google)</li>
+    <li>Subscription and entitlement records stored by Skister, including your RevenueCat subscriber profile linked to your user ID</li>
   </ul>
+
+  <h2>Subscriptions (Apple / Google)</h2>
+  <p class="note">
+  Deleting your Skister account does <strong>not</strong> cancel an active Premium subscription billed through
+  the Apple App Store or Google Play. To stop future charges, open your device’s
+  <strong>Subscriptions</strong> settings and cancel Skister Premium there. You can still delete your Skister
+  account even if a subscription is active; we remove the data we control, but the store contract continues
+  until you cancel with Apple or Google.
+  </p>
 
   <h2>What may be retained or anonymised</h2>
   <ul>
