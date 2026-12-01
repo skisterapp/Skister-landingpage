@@ -167,8 +167,8 @@
         .search-box input { width: 100%; padding: 0.6rem 1rem; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-card); color: var(--text); font-size: 0.95rem; }
 
         /* Tabs in content */
-        .tab-content { display: none; }
-        .tab-content.active { display: block; }
+        .tab-content { display: none !important; }
+        .tab-content.active { display: block !important; }
 
         /* Messages */
         .msg { padding: 0.75rem 1rem; border-radius: 8px; margin-bottom: 1rem; display: none; }
@@ -527,12 +527,23 @@
             showLoginPage();
         }
 
+        let adminCommentsRequestId = 0;
+
         function switchPage(pageId) {
+            adminCommentsRequestId += 1;
             document.querySelectorAll('.nav-link[data-page]').forEach(el => {
                 el.classList.toggle('active', el.getAttribute('data-page') === pageId);
             });
             document.querySelectorAll('.tab-content[id^="page-"]').forEach(el => {
-                el.classList.toggle('active', el.id === 'page-' + pageId);
+                const isActive = el.id === 'page-' + pageId;
+                el.classList.toggle('active', isActive);
+                if ('inert' in HTMLElement.prototype) {
+                    el.inert = !isActive;
+                }
+                if (!isActive && el.id === 'page-comments') {
+                    const box = document.getElementById('comments-admin-content');
+                    if (box) box.innerHTML = '';
+                }
             });
             const titles = { dashboard: 'Dashboard', waitlist: 'Waitlist', comments: 'Comments', seo: 'SEO & publish', settings: 'Settings' };
             document.getElementById('page-title').textContent = titles[pageId] || pageId;
@@ -650,11 +661,14 @@
 
         // Comments
         async function loadAdminComments() {
+            const requestId = ++adminCommentsRequestId;
             const container = document.getElementById('comments-admin-content');
+            if (!container) return;
             container.innerHTML = '<div class="loading"><i class="fa-solid fa-spinner"></i><p>Loading comments…</p></div>';
             try {
                 const res = await fetch(API_BASE + '/blog/comments', { headers: getAuthHeaders() });
                 const data = await res.json();
+                if (requestId !== adminCommentsRequestId) return;
                 if (data.success && Array.isArray(data.comments)) {
                     if (data.comments.length === 0) {
                         container.innerHTML = '<p style="color:var(--text-muted);">No comments yet.</p>';

@@ -14,6 +14,7 @@
     "release:new": "node scripts/release-new.mjs",
     "release:android": "node scripts/release-android.mjs",
     "supabase:deploy": "node scripts/deploy-edge-function.js --deploy --confirm-production --project-ref ayomhapkzckbhgwxenwr",
+    "supabase:deploy-staging": "node scripts/deploy-edge-function.js --deploy --confirm-staging --project-ref ecolzmgcaqmlkxuzweuy",
     "supabase:sync-edge": "node scripts/deploy-edge-function.js --sync-only",
     "test:edge-deploy-guard": "node --test scripts/edge-deploy-guard.test.mjs",
     "verify:edge-deploy": "node scripts/verify-edge-deploy-modules.mjs",

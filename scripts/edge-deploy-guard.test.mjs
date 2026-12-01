@@ -26,4 +26,10 @@ const ok = resolveEdgeDeployIntent(
 assert.equal(ok.mode, 'deploy')
 assert.equal(ok.allowed, true)
 
+const stagingOk = resolveEdgeDeployIntent(
+  [...base, '--deploy', '--confirm-staging', '--project-ref', 'ecolzmgcaqmlkxuzweuy'],
+  { SKISTER_EDGE_STAGING_DEPLOY_APPROVED: '1' },
+)
+assert.equal(stagingOk.target, 'staging')
+
 console.log('PASS edge-deploy-guard.test.mjs')
