@@ -34,3 +34,13 @@ SKISTER_EDGE_DEPLOY_APPROVED=1 npm run supabase:deploy
 ## Rollback artifact (retained)
 
 `rollout-artifacts/edge-v146-production-download/` — v146 CLI download; not auto-applied (owner kept v147).
+
+## Residual bypass paths (documented)
+
+| Path | Risk |
+|------|------|
+| `Skister-main/build/prod-auth-pages-deploy/package.json` | Direct `supabase functions deploy` (artifact tree; not wired to guarded `npm run supabase:deploy` in root) |
+| `Skister-landingpage/package.json` | Legacy copy + direct deploy |
+| Old worktrees / checkpoints | Unguarded `supabase:deploy` scripts |
+
+Primary **Skisterapp** and **Skister-main** root `package.json` entries use guarded `deploy-edge-function.js`.
