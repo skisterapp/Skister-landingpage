@@ -19,11 +19,11 @@ function patchLegalPage(fileName, type) {
   }
 
   html = html.replace(
-    /<p id="legal-page-updated" class="legal-updated">\s*<\/p>/,
+    /<p id="legal-page-updated" class="legal-updated">[^<]*<\/p>/,
     `<p id="legal-page-updated" class="legal-updated">${updated}</p>`,
   )
   html = html.replace(
-    /<div id="legal-page-content" aria-live="polite">\s*<\/div>/,
+    /<div id="legal-page-content" aria-live="polite">[\s\S]*?<\/div>/,
     `<div id="legal-page-content" aria-live="polite">\n${body}\n    </div>`,
   )
 
