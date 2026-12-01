@@ -76,7 +76,7 @@ const ALL_KEYS = [
     'home.blog.title', 'home.blog.subtitle', 'home.blog.viewAll',
     'download.title', 'download.subtitle', 'download.apple.line1', 'download.apple.line2', 'download.android.line1', 'download.android.line2',
     'download.badge', 'download.hint',
-    'faq.title', 'faq.q1', 'faq.a1', 'faq.q2', 'faq.a2', 'faq.q3', 'faq.a3', 'faq.q4', 'faq.a4', 'faq.q5', 'faq.a5', 'faq.q6', 'faq.a6',
+    'faq.title', 'faq.q1', 'faq.a1', 'faq.q2', 'faq.a2', 'faq.q3', 'faq.a3', 'faq.q4', 'faq.a4', 'faq.q5', 'faq.a5', 'faq.q6', 'faq.a6', 'faq.q7', 'faq.a7',
     'disclaimer.title', 'disclaimer.text',
     'footer.product', 'footer.features', 'footer.howItWorks', 'footer.faq', 'footer.download', 'footer.feedback',
     'footer.legal', 'footer.privacy', 'footer.terms', 'footer.support', 'footer.contact', 'footer.help', 'footer.admin',
@@ -294,7 +294,29 @@ async function initEditor() {
 }
 
 async function checkAuth() {
-    if (sessionStorage.getItem('landingAdminAuth')) showEditor();
+    if (sessionStorage.getItem('landingAdminAuth')) {
+        showEditor();
+        return;
+    }
+    const password = sessionStorage.getItem('landingAdminPassword');
+    if (!password) return;
+    try {
+        const res = await fetch(API_BASE + '/landing-admin-verify', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Authorization: 'Bearer ' + ANON_KEY,
+                'X-Admin-Password': password,
+            },
+        });
+        const data = await res.json().catch(function () { return {}; });
+        if (res.ok && data.ok) {
+            sessionStorage.setItem('landingAdminAuth', 'true');
+            showEditor();
+        }
+    } catch (err) {
+        /* login form stays visible */
+    }
 }
 
 async function loadContent() {
@@ -472,7 +494,7 @@ function renderFields() {
 
         if (sec.id === 'faq') {
             if (keys.includes('faq.title')) html += renderFieldInput('faq.title');
-            for (let i = 1; i <= 6; i++) {
+            for (let i = 1; i <= 7; i++) {
                 const qKey = 'faq.q' + i;
                 const aKey = 'faq.a' + i;
                 html += '<div class="landing-faq-pair">';

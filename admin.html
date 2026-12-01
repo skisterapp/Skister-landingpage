@@ -290,9 +290,10 @@
                 <!-- Dashboard -->
                 <div id="page-dashboard" class="tab-content active">
                     <div class="stats" id="dashboard-stats">
-                        <div class="stat"><div class="num" id="stat-total">–</div><div class="lbl">Waitlist</div></div>
-                        <div class="stat"><div class="num" id="stat-today">–</div><div class="lbl">Today</div></div>
-                        <div class="stat"><div class="num" id="stat-week">–</div><div class="lbl">This week</div></div>
+                        <div class="stat"><div class="num" id="stat-total">–</div><div class="lbl">Confirmed (launch export)</div></div>
+                        <div class="stat"><div class="num" id="stat-records">–</div><div class="lbl">All subscriber rows</div></div>
+                        <div class="stat"><div class="num" id="stat-today">–</div><div class="lbl">Confirmed today</div></div>
+                        <div class="stat"><div class="num" id="stat-week">–</div><div class="lbl">Confirmed this week</div></div>
                     </div>
                     <div class="card">
                         <div class="card-header">Quick links</div>
@@ -404,9 +405,70 @@
 
         let allEmails = [];
         let filteredEmails = [];
+        let waitlistMarketingCount = 0;
         let restoreFileContent = null;
 
-        window.addEventListener('DOMContentLoaded', () => { showLoginPage(); });
+        function escapeHtml(value) {
+            return String(value ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;');
+        }
+
+        function rowMarketingEligible(record) {
+            if (record.marketingEligible === true) return true;
+            if (record.marketingEligible === false) return false;
+            const status = String(record.status || '');
+            if (status !== 'confirmed') return false;
+            const email = String(record.email || '').toLowerCase();
+            if (/@example\.(com|invalid|test)$/.test(email) || /\+(test|qa|smoke)@/.test(email)) return false;
+            return true;
+        }
+
+        function waitlistInstant(record) {
+            const candidates = [record.subscribedAt, record.confirmedAt, record.createdAt, record.updatedAt];
+            for (let i = 0; i < candidates.length; i++) {
+                const raw = candidates[i];
+                if (!raw) continue;
+                const d = new Date(raw);
+                if (!Number.isNaN(d.getTime()) && d.getTime() > 0) return d;
+            }
+            return null;
+        }
+
+        function formatWaitlistDate(record) {
+            const d = waitlistInstant(record);
+            if (!d) return 'Date unavailable';
+            return d.toLocaleString('en-US', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'UTC' }) + ' UTC';
+        }
+
+        async function tryRestoreAdminSession() {
+            const pwd = sessionStorage.getItem('landingAdminPassword');
+            if (!pwd) {
+                showLoginPage();
+                return;
+            }
+            try {
+                const res = await fetch(API_BASE + '/landing-admin-verify', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + ANON_KEY, 'X-Admin-Password': pwd }
+                });
+                const data = await res.json().catch(() => ({}));
+                if (res.ok && data.ok) {
+                    sessionStorage.setItem('adminAuthenticated', 'true');
+                    sessionStorage.setItem('landingAdminAuth', 'true');
+                    document.getElementById('login-page').style.display = 'none';
+                    document.getElementById('cms').classList.add('show');
+                    switchPage(location.hash === '#seo' ? 'seo' : 'dashboard');
+                    loadWaitlistData();
+                    return;
+                }
+            } catch (err) { /* show login */ }
+            showLoginPage();
+        }
+
+        window.addEventListener('DOMContentLoaded', () => { tryRestoreAdminSession(); });
 
         function getAuthHeaders() {
             const pwd = sessionStorage.getItem('landingAdminPassword') || '';
@@ -512,6 +574,9 @@
                 const data = await res.json();
                 if (data.success) {
                     allEmails = data.emails || [];
+                    waitlistMarketingCount = typeof data.marketingCount === 'number'
+                        ? data.marketingCount
+                        : allEmails.filter(function (e) { return rowMarketingEligible(e); }).length;
                     filteredEmails = [...allEmails];
                     updateStats();
                     renderWaitlistTable();
@@ -524,13 +589,22 @@
         }
 
         function updateStats() {
-            const total = allEmails.length;
-            document.getElementById('stat-total').textContent = total;
-            const today = new Date(); today.setHours(0,0,0,0);
-            const todayCount = allEmails.filter(e => { const d = new Date(e.subscribedAt); d.setHours(0,0,0,0); return d.getTime() === today.getTime(); }).length;
+            document.getElementById('stat-total').textContent = waitlistMarketingCount;
+            document.getElementById('stat-records').textContent = allEmails.length;
+            const today = new Date(); today.setUTCHours(0, 0, 0, 0);
+            const launchRows = allEmails.filter(function (e) { return rowMarketingEligible(e); });
+            const todayCount = launchRows.filter(function (e) {
+                const d = waitlistInstant(e);
+                if (!d) return false;
+                const u = new Date(d); u.setUTCHours(0, 0, 0, 0);
+                return u.getTime() === today.getTime();
+            }).length;
             document.getElementById('stat-today').textContent = todayCount;
-            const weekAgo = new Date(); weekAgo.setDate(weekAgo.getDate() - 7);
-            const weekCount = allEmails.filter(e => new Date(e.subscribedAt) >= weekAgo).length;
+            const weekAgo = new Date(); weekAgo.setUTCDate(weekAgo.getUTCDate() - 7);
+            const weekCount = launchRows.filter(function (e) {
+                const d = waitlistInstant(e);
+                return d && d >= weekAgo;
+            }).length;
             document.getElementById('stat-week').textContent = weekCount;
         }
 
@@ -540,12 +614,12 @@
                 wrap.innerHTML = '<div class="empty"><i class="fa-solid fa-inbox"></i><p>No subscribers</p></div>';
                 return;
             }
-            const formatDate = (s) => {
-                const d = new Date(s);
-                return d.toLocaleString('en-US', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-            };
-            wrap.innerHTML = '<table><thead><tr><th>#</th><th>Email</th><th>Subscribed</th></tr></thead><tbody>' +
-                filteredEmails.map((e, i) => '<tr><td>' + (i+1) + '</td><td>' + e.email + '</td><td>' + formatDate(e.subscribedAt) + '</td></tr>').join('') +
+            wrap.innerHTML = '<table><thead><tr><th>#</th><th>Email</th><th>Status</th><th>Subscribed</th></tr></thead><tbody>' +
+                filteredEmails.map(function (e, i) {
+                    const testTag = e.isTest ? ' <span style="color:var(--text-muted);font-size:0.75rem;">(test)</span>' : '';
+                    const status = escapeHtml(e.status || 'unknown');
+                    return '<tr><td>' + (i + 1) + '</td><td>' + escapeHtml(e.email) + testTag + '</td><td>' + status + '</td><td>' + formatWaitlistDate(e) + '</td></tr>';
+                }).join('') +
                 '</tbody></table>';
         }
 
@@ -562,8 +636,14 @@
 
         function exportToCSV() {
             if (allEmails.length === 0) { showMessage('No emails to export', 'error'); return; }
-            let csv = 'Email,Subscribed\n';
-            allEmails.forEach(e => { csv += '"' + e.email + '","' + (e.subscribedAt || '') + '"\n'; });
+            const exportRows = allEmails.filter(function (e) { return rowMarketingEligible(e); });
+            if (exportRows.length === 0) { showMessage('No launch-ready subscribers to export', 'error'); return; }
+            let csv = 'Email,Status,SubscribedUtc,IsTest\n';
+            exportRows.forEach(function (e) {
+                const instant = waitlistInstant(e);
+                const iso = instant ? instant.toISOString() : '';
+                csv += '"' + String(e.email).replace(/"/g, '""') + '","' + String(e.status || '') + '","' + iso + '","' + (e.isTest ? 'yes' : 'no') + '"\n';
+            });
             const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
             const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'skister-waitlist-' + new Date().toISOString().split('T')[0] + '.csv'; a.click(); URL.revokeObjectURL(a.href);
         }
@@ -587,7 +667,7 @@
                         });
                         let html = '';
                         Object.keys(bySlug).sort().forEach(slug => {
-                            html += '<div class="comments-by-post"><h4>Post: ' + slug + '</h4>';
+                            html += '<div class="comments-by-post"><h4>Post: ' + escapeHtml(slug) + '</h4>';
                             bySlug[slug].forEach(c => {
                                 const dateStr = c.createdAt ? new Date(c.createdAt).toLocaleString() : '';
                                 const author = (c.authorName || 'Anonymous').replace(/</g, '&lt;');
@@ -642,10 +722,23 @@
             try {
                 const backup = { version: 1, exportedAt: new Date().toISOString(), type };
                 if (type === 'full' || type === 'blog') {
-                    const postsRes = await fetch(API_BASE + '/blog/posts', { headers: { 'Authorization': 'Bearer ' + ANON_KEY } });
+                    const postsRes = await fetch(API_BASE + '/blog/posts?summary=1', { headers: { 'Authorization': 'Bearer ' + ANON_KEY } });
                     const postsData = await postsRes.json();
-                    const posts = (postsData.success && postsData.posts) ? postsData.posts : [];
-                    backup.blogPosts = posts;
+                    if (!postsRes.ok || !postsData.success || !Array.isArray(postsData.posts)) {
+                        throw new Error(postsData.error || 'Failed to fetch blog list');
+                    }
+                    const posts = postsData.posts;
+                    const fullPosts = [];
+                    for (const p of posts) {
+                        if (!p.slug) throw new Error('Blog list row is missing a slug');
+                        const one = await fetch(API_BASE + '/blog/posts/' + encodeURIComponent(p.slug), { headers: { 'Authorization': 'Bearer ' + ANON_KEY } });
+                        const oneData = await one.json().catch(function () { return {}; });
+                        if (!one.ok || !oneData.success || !oneData.post) {
+                            throw new Error('Failed to fetch full article ' + p.slug);
+                        }
+                        fullPosts.push(oneData.post);
+                    }
+                    backup.blogPosts = fullPosts;
                     backup.blogHistory = {};
                     for (const p of posts) {
                         if (p.slug) {
