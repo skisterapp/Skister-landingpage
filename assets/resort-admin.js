@@ -1,6 +1,29 @@
 (function () {
   const SUPABASE_URL = 'https://ayomhapkzckbhgwxenwr.supabase.co'
   const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImF5b21oYXBremNrYmhnd3hlbndyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzE2MDU5NzEsImV4cCI6MjA4NzE4MTk3MX0.z5ZOt2q6wG75jgr2qM9cSguDAwrq9scwt6YzRlXuKO8'
+  const $ = sel => document.querySelector(sel)
+  const guidance = 'Secure sign-in is unavailable. Use an up-to-date browser over HTTPS, allow site data and reload this page.'
+  const remoteWarning = 'Server sign-out could not be confirmed. Other sessions may still be active.'
+  const localWarning = 'Local sign-out could not be confirmed. Clear site data before sharing this browser.'
+  // Check before constructing the controller or restoring any saved session.
+  // BroadcastChannel is optional. Storage events still invalidate the view.
+  function supported() {
+    try {
+      return window.isSecureContext && typeof window.supabase?.createClient === 'function' &&
+        typeof navigator.locks?.request === 'function' && typeof window.crypto?.randomUUID === 'function' &&
+        typeof window.AbortController === 'function' && typeof window.AbortSignal?.timeout === 'function' &&
+        typeof window.AbortSignal?.prototype?.throwIfAborted === 'function' &&
+        [window.fetch, window.atob, window.URL, window.URLSearchParams, window.DOMException,
+          window.Headers, window.Request, window.Response, Element.prototype.replaceChildren,
+          Array.prototype.at].every(api => typeof api === 'function')
+    } catch { return false }
+  }
+  if (!supported()) {
+    loginMessage(guidance)
+    return
+  }
+  let authReady = false
+
   const EDGE = SUPABASE_URL + '/functions/v1/make-server-080ebf84'
 
   // Share the normal CMS session, never the SDK's in-flight writes. A local
@@ -9,7 +32,8 @@
   const authKey = 'sb-' + new URL(SUPABASE_URL).hostname.split('.')[0] + '-auth-token'
   const logoutKey = authKey + '-cms-logout'
   const loginKey = authKey + '-cms-login'
-  const logoutWarning = 'Signed out locally. Server sign-out could not be confirmed. Other sessions may still be active.'
+  const credentialKeys = [authKey, authKey + '-user', authKey + '-code-verifier']
+  const logoutWarning = 'Signed out locally. ' + remoteWarning
   const expired = 'Session expired. Sign in again.'
   const changed = () => new DOMException('Session changed', 'AbortError')
   const commit = fn => navigator.locks.request(authKey + '-cms-write', fn)
@@ -25,19 +49,33 @@
       const { sub, session_id: sid, exp } = JSON.parse(atob(encoded))
       if (!sub || sub !== session.user.id || typeof sid !== 'string' || !sid ||
           !Number.isSafeInteger(exp) || !session.refresh_token) return null
-      return { id: JSON.stringify([sub, sid]), expires: exp * 1000, session }
+      return { id: JSON.stringify([sub, sid]), sid, expires: exp * 1000, session }
     } catch { return null }
+  }
+
+  function savedSession() {
+    const raw = localStorage.getItem(authKey)
+    try { return identify(JSON.parse(raw)) } catch { return null }
+  }
+
+  // Existing unscoped logout markers still apply. New markers belong only to
+  // the departing session, including for a new login by the same reviewer.
+  function logoutMarker(value) {
+    const marker = localStorage.getItem(logoutKey)
+    if (value && marker?.startsWith('end:') && !marker.startsWith('end:' + value.sid + ':')) return null
+    return marker
   }
 
   function stored() {
     try {
-      if (localStorage.getItem(logoutKey) !== null) return null
-      return identify(JSON.parse(localStorage.getItem(authKey)))
+      const value = savedSession()
+      if (!value || logoutMarker(value) || sessionStorage.getItem(logoutKey) === value.sid) return null
+      return value
     } catch { return null }
   }
 
   function forgetSession() {
-    for (const suffix of ['', '-user', '-code-verifier']) localStorage.removeItem(authKey + suffix)
+    for (const key of credentialKeys) localStorage.removeItem(key)
   }
 
   // Auth runs in memory per operation. No delayed SDK save, remove, retry or
@@ -133,7 +171,6 @@
   let currentPage = 'dashboard'
   let chartInstances = []
 
-  const $ = (sel) => document.querySelector(sel)
   const content = $('#content')
   const pageTitle = $('#page-title')
   const topbarActions = $('#topbar-actions')
@@ -242,7 +279,7 @@
     clearTimeout(expiry)
     $('#login-email').value = ''
     $('#login-password').value = ''
-    $('#login-btn').disabled = false
+    $('#login-btn').disabled = !authReady
     destroyCharts()
     resortsState = { q: '', sort: 'name', page: 1 }
     for (const el of [content, topbarActions, pageTitle, $('#user-bar'), $('#toast'),
@@ -252,47 +289,102 @@
     showLogin()
   }
 
+  // Only logout may fall back on lock denial. Never retry a callback that
+  // already ran, or bypass the lock for login, refresh or an evidence write.
+  async function logoutWrite(action) {
+    let entered = false
+    try {
+      return await commit(() => {
+        entered = true
+        return action()
+      })
+    } catch (error) {
+      if (entered) throw error
+      return action()
+    }
+  }
+
   async function logout(reason = '') {
     if (!active) return
+    const owner = active
+    const blockTab = () => {
+      try { sessionStorage.setItem(logoutKey, owner.sid) } catch { /* show the local warning */ }
+    }
     let prior
-    try { prior = current(active) } catch { return }
-    const marker = crypto.randomUUID()
+    try { prior = current(owner) } catch {
+      blockTab()
+      loginMessage(localWarning + ' ' + remoteWarning)
+      return
+    }
+    const marker = 'end:' + prior.sid + ':' + crypto.randomUUID()
     clearDashboard()
     const { signal } = requests
     $('#login-btn').disabled = true
     const endLocalSession = () => {
-      if (stored()?.id !== prior.id) return false
-      try { localStorage.setItem(logoutKey, marker) } finally { forgetSession() }
-      return true
+      // Synchronous even on pagehide. A delayed denial must never clear
+      // credentials that a different login has installed in the meantime.
+      try {
+        if (savedSession()?.id !== prior.id) return 'replaced'
+        try { localStorage.setItem(logoutKey, marker) } catch { /* still try removal */ }
+        if (savedSession()?.id !== prior.id) return 'replaced'
+        forgetSession()
+        const remaining = savedSession()
+        if (remaining && remaining.id !== prior.id) return 'replaced'
+        if (credentialKeys.every(key => localStorage.getItem(key) === null)) return 'cleared'
+      } catch { /* fall through to the tab-local barrier */ }
+      blockTab()
+      return 'unconfirmed'
     }
-    // Serialize with login and refresh. If navigation interrupts the lock
-    // request, leave the same durable barrier before this document is frozen.
     window.addEventListener('pagehide', endLocalSession, { once: true })
     try {
-      if (!await commit(endLocalSession)) return
-      loginMessage('Signed out locally. Requesting server sign-out…', true)
-      // Same endpoint and user JWT as auth.signOut(), retaining 401/403/404
-      // errors that the high-level helper treats as successful local removal.
-      const { error } = await withAuth(auth => auth.admin.signOut(prior.session.access_token, 'global'))
-      if (error) throw error
-      await commit(() => {
-        if (signal.aborted || localStorage.getItem(logoutKey) !== marker) return
-        localStorage.setItem(logoutKey, 'confirmed')
-        loginMessage(reason || 'Signed out locally. Server sign-out succeeded.', !reason)
-      })
+      const local = await logoutWrite(endLocalSession)
+      if (signal.aborted) return
+      if (local === 'replaced') {
+        loginMessage('The session changed. Server sign-out was not requested.')
+        return
+      }
+      const cleared = local === 'cleared'
+      const prefix = (reason ? reason + ' ' : '') + (cleared ? 'Signed out locally.' : localWarning)
+      loginMessage(prefix + ' Requesting server sign-out…', cleared && !reason)
+      // Use the departing user's JWT. The high-level signOut helper treats
+      // some 401/403/404 responses as successful local removal.
+      let confirmed = false
+      try {
+        const { error } = await withAuth(auth => auth.admin.signOut(prior.session.access_token, 'global'))
+        confirmed = !error
+      } catch { /* report unconfirmed revocation */ }
+      if (signal.aborted) return
+      // Failure to store the receipt cannot undo a verified HTTP outcome.
+      if (confirmed && cleared) {
+        try {
+          await logoutWrite(() => {
+            if (!signal.aborted && localStorage.getItem(logoutKey) === marker && !savedSession()) {
+              localStorage.setItem(logoutKey, marker + ':confirmed')
+            }
+          })
+        } catch {
+          // A receipt applies only to this logout. Leave the barrier intact.
+          try { sessionStorage.setItem(logoutKey + '-receipt', marker) } catch { /* no durable receipt */ }
+        }
+      }
+      if (!signal.aborted) {
+        loginMessage(prefix + ' ' + (confirmed ? 'Server sign-out succeeded.' : remoteWarning),
+          cleared && confirmed && !reason)
+      }
     } catch {
-      if (!signal.aborted && localStorage.getItem(logoutKey) === marker) {
-        loginMessage((reason ? reason + ' ' : '') + logoutWarning)
+      if (!signal.aborted) {
+        blockTab()
+        loginMessage(localWarning + ' ' + remoteWarning)
       }
     } finally {
       window.removeEventListener('pagehide', endLocalSession)
-      if (!signal.aborted) $('#login-btn').disabled = false
+      if (!signal.aborted) $('#login-btn').disabled = !authReady
     }
   }
 
   async function activate(value, signal) {
     signal.throwIfAborted()
-    const owner = { id: value.id, signal }
+    const owner = { id: value.id, sid: value.sid, signal }
     active = owner
     if (value.expires <= Date.now() + 60000) await refresh(owner)
     schedule(owner)
@@ -316,7 +408,7 @@
   $('#login-form')?.addEventListener('submit', async (e) => {
     e.preventDefault()
     const btn = $('#login-btn')
-    if (btn.disabled || !window.supabase) return
+    if (btn.disabled || !authReady) return
     const email = $('#login-email').value.trim()
     const password = $('#login-password').value
     clearDashboard()
@@ -346,10 +438,15 @@
     } catch (ex) {
       if (!signal.aborted) {
         clearDashboard()
-        loginMessage(ex.message || 'Sign in failed')
+        if (ex.name === 'AuthApiError') loginMessage(ex.message)
+        else if (ex.name === 'AbortError') loginMessage('Session changed. Sign in again.')
+        else if (ex.name === 'SecurityError' || !supported()) {
+          authReady = false
+          loginMessage(guidance)
+        } else loginMessage('Could not sign in. Check your connection and try again.')
       }
     } finally {
-      if (!signal.aborted) btn.disabled = false
+      if (!signal.aborted) btn.disabled = !authReady
     }
   })
 
@@ -362,6 +459,7 @@
     } catch { clearDashboard() }
   }
   window.addEventListener('storage', event => {
+    if (!authReady) return
     if (!active && !pending && (event.key === null || (event.key === logoutKey && event.newValue))) {
       clearDashboard()
     }
@@ -999,25 +1097,45 @@
   }
 
   async function init() {
+    authReady = false
     clearDashboard()
     const { signal } = requests
-    if (!window.supabase || !navigator.locks) {
-      $('#login-btn').disabled = true
-      return loginMessage('Secure sign-in is unavailable in this browser.')
-    }
     try {
-      const marker = localStorage.getItem(logoutKey)
-      if (marker !== null) {
-        if (marker !== 'confirmed') loginMessage(logoutWarning)
+      // An exposed Web Locks API can still reject requests. Check actual
+      // access, including storage read/write, before restoring or signing in.
+      const ready = await commit(() => {
+        const probe = authKey + '-check-' + crypto.randomUUID()
+        for (const storage of [localStorage, sessionStorage]) {
+          storage.setItem(probe, '1')
+          const ok = storage.getItem(probe) === '1'
+          storage.removeItem(probe)
+          if (!ok || storage.getItem(probe) !== null) return false
+        }
+        return true
+      })
+      if (signal.aborted) return
+      if (!ready) return loginMessage(guidance)
+      const value = savedSession()
+      const marker = logoutMarker(value)
+      authReady = true
+      if (value && (marker || sessionStorage.getItem(logoutKey) === value.sid)) {
+        loginMessage(localWarning)
         return
       }
-      const value = stored()
+      if (marker !== null) {
+        const confirmed = marker === 'confirmed' || marker.endsWith(':confirmed') ||
+          sessionStorage.getItem(logoutKey + '-receipt') === marker
+        if (!confirmed) loginMessage(logoutWarning)
+        return
+      }
       if (value) await activate(value, signal)
-    } catch (err) {
+    } catch {
       if (!signal.aborted) {
         clearDashboard()
-        loginMessage(err.message)
+        loginMessage(authReady ? 'Could not restore this session. Sign in again.' : guidance)
       }
+    } finally {
+      if (!signal.aborted) $('#login-btn').disabled = !authReady
     }
   }
 

@@ -1,5 +1,5 @@
 // Offline dashboard regression. Intercept every request, including Auth and all CDN assets.
-const { chromium } = require('playwright')
+const { chromium, webkit } = require('playwright')
 const { createHash, randomUUID } = require('node:crypto')
 const { join, dirname } = require('node:path')
 const { existsSync } = require('node:fs')
@@ -25,7 +25,10 @@ const alternate = { ...user, id: uid(25), email: 'alternate@example.invalid' }
 const proof = n => createHash('sha256').update('review-' + n).digest('hex')
 const start = { actor: uid(20), decision: 'start_review', changed_at: '2026-12-14T14:50:00Z' }
 async function run() {
-  const browser = await chromium.launch({ args: ['--disable-background-networking'] })
+  const engine = process.env.SK156_BROWSER || 'chromium'
+  assert.ok(['chromium', 'webkit'].includes(engine))
+  const browser = engine === 'webkit' ? await webkit.launch() : await chromium.launch({ args: ['--disable-background-networking'] })
+  console.log(engine, browser.version())
   try {
     const context = await browser.newContext({ viewport: { width: 1440, height: 1050 }, serviceWorkers: 'block' })
     const page = await context.newPage()
@@ -35,7 +38,7 @@ async function run() {
     const actions = []
     let deny = false
     let logoutStatus = 204
-    let logins = 0, logouts = 0, queues = 0, revision = 1
+    let meRequests = 0, logins = 0, logouts = 0, queues = 0, revision = 1
     let holdDetail
     const sessions = new Map()
     const rotations = new Map()
@@ -110,6 +113,7 @@ async function run() {
         return logoutStatus === 204 ? route.fulfill({ status: 204, headers: cors }) : json({ message: 'Synthetic failure' }, logoutStatus)
       }
       if (path.endsWith('/landing-cms/me')) {
+        meRequests++
         assert.ok(account)
         return json({ role: cmsRole, userId: account.id, email: account.email })
       }
@@ -360,6 +364,181 @@ async function run() {
       await (await delivered).finished()
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     }
+
+    // Start with a genuine synthetic session so every unsupported tab must
+    // decline both a fresh login and automatic restoration of that session.
+    await login()
+    await rows.first().waitFor()
+    const saved = await storedIdentity(page)
+    const callsBefore = { logins, queues, meRequests, rotations: sessions.size }
+    const unavailable = async feature => {
+      const tab = await context.newPage()
+      tab.setDefaultTimeout(5000)
+      tab.on('pageerror', e => errors.push(e.message))
+      await tab.addInitScript(name => {
+        const remove = (object, key) => Object.defineProperty(object, key, { value: undefined })
+        if (name === 'noLocks') remove(navigator, 'locks')
+        if (name === 'noRequest') remove(navigator.locks, 'request')
+        if (name === 'denied') Object.defineProperty(navigator.locks, 'request', {
+          value: () => Promise.reject(new DOMException('Denied', 'SecurityError')),
+        })
+        if (name === 'timeout') remove(AbortSignal, 'timeout')
+        if (name === 'throwIfAborted') remove(AbortSignal.prototype, 'throwIfAborted')
+        if (name === 'randomUUID') remove(crypto, 'randomUUID')
+        if (name === 'localStorage' || name === 'sessionStorage') Object.defineProperty(window, name, {
+          get: () => { throw new DOMException('Denied', 'SecurityError') },
+        })
+        if (name === 'controller') remove(window, 'AbortController')
+        if (name === 'signal') remove(window, 'AbortSignal')
+      }, feature)
+      await tab.goto(feature === 'http' ? url.replace('https:', 'http:') : url)
+      const message = tab.getByRole('alert')
+      await message.waitFor()
+      assert.match(await message.textContent(), /secure sign-in is unavailable.*HTTPS.*site data.*reload/i, feature)
+      assert.equal(await tab.isDisabled('#login-btn'), true, feature)
+      assert.equal(await tab.isVisible('#app'), false, feature)
+      assert.equal(await tab.textContent('#content'), '', feature)
+      assert.equal(await tab.textContent('#user-bar'), '', feature)
+      await tab.close()
+    }
+    for (const name of ['http', 'noLocks', 'noRequest', 'denied', 'localStorage', 'sessionStorage']) await unavailable(name)
+    assert.deepEqual({ logins, queues, meRequests, rotations: sessions.size }, callsBefore)
+    console.log('PASS HTTP, missing or rejected locks and storage denial block login and restoration with guidance')
+    for (const name of ['timeout', 'throwIfAborted', 'randomUUID', 'controller', 'signal']) await unavailable(name)
+    assert.deepEqual({ logins, queues, meRequests, rotations: sessions.size }, callsBefore)
+    assert.deepEqual(await storedIdentity(page), saved)
+    assert.deepEqual(errors, [])
+    console.log('PASS missing AbortSignal helpers, AbortController or secure UUID support prevent authentication')
+
+    // Lock permission can change while a reviewer has confidential data open.
+    const rejectLocks = target => target.evaluate(() => {
+      window.deniedLocks = 0
+      Object.defineProperty(navigator, 'locks', {
+        value: { request: () => {
+          window.deniedLocks++
+          return Promise.reject(new DOMException('Denied', 'SecurityError'))
+        } },
+      })
+    })
+    for (const status of [500, 204]) {
+      logoutStatus = status
+      const priorLogouts = logouts
+      const otherTab = await secondTab()
+      await otherTab.waitForSelector('.ri-row')
+      await rows.first().click()
+      await panel.waitFor()
+      await rejectLocks(page)
+      await page.click('#logout-btn')
+      const feedback = status === 204 ? /Server sign-out succeeded/ : /Server sign-out could not be confirmed/
+      await page.getByText(feedback).waitFor()
+      assert.equal(logouts, priorLogouts + 1)
+      assert.ok(await page.evaluate(() => window.deniedLocks > 0))
+      await cleared(page)
+      await cleared(otherTab)
+      await otherTab.close()
+      const beforeReload = meRequests
+      await page.reload()
+      await page.waitForSelector('#login-btn:enabled')
+      await cleared(page)
+      if (status === 500) await page.getByText(feedback).waitFor()
+      assert.equal(meRequests, beforeReload)
+      await login()
+      await rows.first().waitFor()
+      console.log('PASS lock rejection during logout clears both tabs and survives reload, HTTP ' + status)
+    }
+
+    // A delayed denial must never remove or revoke an intervening login.
+    await signOut(page)
+    for (const account of [alternate, user]) {
+      const replacement = await secondTab()
+      await login()
+      await rows.first().click()
+      await panel.waitFor()
+      const old = await storedIdentity(page)
+      const before = logouts
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, 'locks', {
+          value: { request: () => new Promise((_, reject) => {
+            window.rejectPending = () => reject(new DOMException('Denied', 'SecurityError'))
+          }) },
+        })
+      })
+      await page.click('#logout-btn')
+      assert.equal(await page.evaluate(() => typeof window.rejectPending), 'function')
+      await signIn(replacement, account)
+      await replacement.getByText(account.email).waitFor()
+      const fresh = await storedIdentity(replacement)
+      assert.notEqual(fresh.sid, old.sid)
+      await page.evaluate(() => window.rejectPending())
+      await page.waitForSelector('#login-btn:enabled')
+      assert.equal(await page.textContent('#content'), '')
+      assert.equal(logouts, before)
+      assert.deepEqual(await storedIdentity(replacement), fresh)
+      await replacement.reload()
+      await replacement.getByText(account.email).waitFor()
+      assert.deepEqual(await storedIdentity(replacement), fresh)
+      await signOut(replacement)
+      await replacement.close()
+      await page.reload()
+      await page.waitForSelector('#login-btn:enabled')
+    }
+    console.log('PASS delayed lock rejection preserves newer different-account and same-account sessions')
+
+    // Do not infer server state from local storage operations or vice versa.
+    for (const status of [500, 204]) {
+      await login()
+      await rows.first().click()
+      await panel.waitFor()
+      await rejectLocks(page)
+      await page.evaluate(() => {
+        for (const method of ['setItem', 'removeItem']) {
+          const original = Storage.prototype[method]
+          Storage.prototype[method] = function (...args) {
+            if (this === localStorage) throw new DOMException('Denied', 'SecurityError')
+            return original.apply(this, args)
+          }
+        }
+      })
+      logoutStatus = status
+      const priorLogouts = logouts
+      await page.click('#logout-btn')
+      const outcome = status === 204 ? /Server sign-out succeeded/ : /Server sign-out could not be confirmed/
+      await page.getByText(outcome).waitFor()
+      assert.equal(logouts, priorLogouts + 1)
+      assert.match(await page.textContent('#login-error'), /Local sign-out could not be confirmed.*Clear site data/)
+      assert.equal(await page.textContent('#content'), '')
+      assert.ok(await storedIdentity(page), 'denied removal must leave credentials for the reload check')
+      const beforeRestore = meRequests
+      await page.reload()
+      await page.getByText(/Local sign-out could not be confirmed/i).waitFor()
+      assert.equal(meRequests, beforeRestore)
+      await login()
+      await rows.first().waitFor()
+      logoutStatus = 204
+      await signOut(page)
+      console.log('PASS denied local cleanup blocks tab restoration and reports independent HTTP ' + status + ' outcome')
+    }
+
+    await login()
+    await rows.first().waitFor()
+    await page.evaluate(() => {
+      const set = Storage.prototype.setItem
+      Storage.prototype.setItem = function (key, value) {
+        if (key.endsWith('-cms-logout') && value.endsWith(':confirmed')) {
+          window.receiptDenied = true
+          throw new DOMException('Denied', 'SecurityError')
+        }
+        return set.call(this, key, value)
+      }
+    })
+    await signOut(page)
+    assert.equal(await page.evaluate(() => window.receiptDenied), true)
+    await page.reload()
+    await page.waitForSelector('#login-btn:enabled')
+    await cleared(page)
+    assert.doesNotMatch(await page.textContent('#login-error'), /could not be confirmed/)
+    assert.deepEqual(errors, [])
+    console.log('PASS blocked status writes cannot change a confirmed server outcome or reopen the session')
 
     // A login that started earlier must not commit after a newer password login.
     const newer = await secondTab()
