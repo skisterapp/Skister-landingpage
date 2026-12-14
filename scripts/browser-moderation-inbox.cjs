@@ -37,6 +37,7 @@ async function run() {
     page.on('pageerror', e => errors.push(e.message))
     const actions = []
     let deny = false
+    let lastLogoutSid
     let logoutStatus = 204
     let meRequests = 0, logins = 0, logouts = 0, queues = 0, revision = 1
     let holdDetail
@@ -106,6 +107,7 @@ async function run() {
       if (path === '/auth/v1/logout') {
         assert.ok(account)
         assert.equal(url.searchParams.get('scope'), 'global')
+        lastLogoutSid = sessions.get(req.headers().authorization).sid
         logouts++
         const held = holdLogout
         holdLogout = null
@@ -162,12 +164,15 @@ async function run() {
       await page.fill('#login-password', password)
       await page.click('#login-btn')
     }
-    const cleared = async target => {
+    const clearedView = async target => {
       await target.waitForSelector('#login-view')
       for (const selector of ['#login-email', '#login-password']) assert.equal(await target.inputValue(selector), '')
       for (const selector of ['#content', '#user-bar', '#toast', '#page-title', '#topbar-actions', '#modal-title', '#modal-body', '#modal-footer']) {
         assert.equal(await target.textContent(selector), '', selector)
       }
+    }
+    const cleared = async target => {
+      await clearedView(target)
       assert.equal(await target.evaluate(() => Object.keys(localStorage).some(k => k.endsWith('-auth-token'))), false)
     }
     await login()
@@ -385,9 +390,11 @@ async function run() {
         if (name === 'timeout') remove(AbortSignal, 'timeout')
         if (name === 'throwIfAborted') remove(AbortSignal.prototype, 'throwIfAborted')
         if (name === 'randomUUID') remove(crypto, 'randomUUID')
-        if (name === 'localStorage' || name === 'sessionStorage') Object.defineProperty(window, name, {
-          get: () => { throw new DOMException('Denied', 'SecurityError') },
-        })
+        for (const key of ['localStorage', 'sessionStorage']) {
+          if (name === key || name === 'bothStores') Object.defineProperty(window, key, {
+            get: () => { throw new DOMException('Denied', 'SecurityError') },
+          })
+        }
         if (name === 'controller') remove(window, 'AbortController')
         if (name === 'signal') remove(window, 'AbortSignal')
       }, feature)
@@ -539,6 +546,121 @@ async function run() {
     assert.doesNotMatch(await page.textContent('#login-error'), /could not be confirmed/)
     assert.deepEqual(errors, [])
     console.log('PASS blocked status writes cannot change a confirmed server outcome or reopen the session')
+
+    // Permissions change after a real password grant and a case is open.
+    // The unaffected tab can inspect the shared credential even when the
+    // departing tab loses access to the storage object itself.
+    for (const blocked of [[], ['sessionStorage'], ['localStorage'], ['sessionStorage', 'localStorage']]) {
+      const persistentDenied = blocked.includes('localStorage')
+      const tabDenied = blocked.includes('sessionStorage')
+      for (const reject of [false, true]) {
+        const outcomes = tabDenied && !persistentDenied ? [204, 500, 'replacement'] : [204, 'replacement']
+        for (const outcome of outcomes) {
+          const replacing = outcome === 'replacement'
+          const observer = await secondTab()
+          await observer.waitForSelector('#login-btn:enabled')
+          await login()
+          await rows.first().click()
+          await panel.waitFor()
+          const original = await storedIdentity(observer)
+          if (!persistentDenied && !replacing) await observer.evaluate(() => {
+            const key = Object.keys(localStorage).find(k => k.endsWith('-auth-token'))
+            for (const suffix of ['-user', '-code-verifier']) localStorage.setItem(key + suffix, 'fixture')
+          })
+          const before = logouts
+          logoutStatus = replacing ? 204 : outcome
+          await page.evaluate(({ blocked, reject, replacing }) => {
+            for (const key of blocked) Object.defineProperty(window, key, {
+              get() { throw new DOMException('Denied', 'SecurityError') },
+            })
+            // Pause before acquiring the real write lock so a second login
+            // can win before either the callback or the rejection fallback.
+            const request = navigator.locks.request.bind(navigator.locks)
+            Object.defineProperty(navigator, 'locks', { value: { request(name, action) {
+              const run = () => {
+                if (reject) {
+                  window.logoutLock = 'rejected'
+                  return Promise.reject(new DOMException('Denied', 'SecurityError'))
+                }
+                return request(name, lock => {
+                  window.logoutLock = 'acquired'
+                  return action(lock)
+                })
+              }
+              if (!replacing) return run()
+              return new Promise(resolve => { window.resumeLogout = () => resolve(run()) })
+            } } })
+          }, { blocked, reject, replacing })
+          await page.click('#logout-btn')
+          let expected = persistentDenied ? original : undefined
+          if (replacing) {
+            await clearedView(page)
+            assert.equal(await page.evaluate(() => typeof window.resumeLogout), 'function')
+            const account = reject ? user : alternate
+            await signIn(observer, account)
+            await observer.getByText(account.email).waitFor()
+            expected = await storedIdentity(observer)
+            assert.notEqual(expected.sid, original.sid)
+            await page.evaluate(() => window.resumeLogout())
+          }
+          await page.waitForSelector('#login-btn:enabled')
+          await clearedView(page)
+          const message = await page.textContent('#login-error')
+          assert.equal(await page.evaluate(() => window.logoutLock), reject ? 'rejected' : 'acquired')
+          const requested = !persistentDenied && !replacing
+          assert.equal(logouts, before + Number(requested))
+          assert.deepEqual(await storedIdentity(observer), expected)
+          if (requested) {
+            assert.equal(lastLogoutSid, original.sid)
+            assert.match(message, /Signed out locally\./)
+            assert.match(message, outcome === 204 ? /Server sign-out succeeded/ : /Server sign-out could not be confirmed/)
+            assert.deepEqual(await observer.evaluate(() => Object.keys(localStorage)
+              .filter(k => /-auth-token(?:-user|-code-verifier)?$/.test(k))), [])
+          } else {
+            assert.match(message, /Server sign-out was not requested/)
+            assert.doesNotMatch(message, /Signed out locally|Server sign-out succeeded/)
+            if (persistentDenied) {
+              assert.match(message, /Local sign-out could not be confirmed.*Clear site data/)
+              if (tabDenied) assert.match(message, /may return on reload/)
+              else assert.equal(await page.evaluate(() => {
+                const key = Object.keys(sessionStorage).find(k => k.endsWith('-cms-logout'))
+                return sessionStorage.getItem(key)
+              }), original.sid)
+            } else assert.match(message, /session changed/)
+          }
+          // Reload with permissions restored if at least one barrier was
+          // possible. With neither store, verify the warning and retained
+          // credential, then use the unrestricted tab for explicit cleanup.
+          const beforeReload = meRequests
+          if (!replacing && persistentDenied && tabDenied) {
+            await unavailable('bothStores')
+          } else if (!replacing) {
+            await page.reload()
+            await page.waitForSelector('#login-btn:enabled')
+            await clearedView(page)
+            if (persistentDenied) await page.getByText(/Local sign-out could not be confirmed/).waitFor()
+            if (outcome === 500) await page.getByText(/Server sign-out could not be confirmed/).waitFor()
+          }
+          assert.equal(meRequests, beforeReload)
+          logoutStatus = 204
+          if (expected) {
+            await observer.reload()
+            await observer.getByText(expected.account.email).waitFor()
+            assert.deepEqual(await storedIdentity(observer), expected)
+            await signOut(observer)
+            await page.reload()
+            await page.waitForSelector('#login-btn:enabled')
+          }
+          await observer.close()
+          await cleared(page)
+          assert.deepEqual(errors, [])
+          const storage = blocked.length ? blocked.join('+') + ' denied' : 'both stores available'
+          const result = replacing ? (reject ? 'same' : 'different') + '-account replacement'
+            : requested ? 'HTTP ' + outcome : 'no verified token'
+          console.log('PASS logout with ' + storage + ', locks ' + (reject ? 'rejected' : 'working') + ', ' + result)
+        }
+      }
+    }
 
     // A login that started earlier must not commit after a newer password login.
     const newer = await secondTab()

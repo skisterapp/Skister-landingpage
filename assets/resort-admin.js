@@ -307,33 +307,33 @@
   async function logout(reason = '') {
     if (!active) return
     const owner = active
-    const blockTab = () => {
-      try { sessionStorage.setItem(logoutKey, owner.sid) } catch { /* show the local warning */ }
-    }
-    let prior
-    try { prior = current(owner) } catch {
-      blockTab()
-      loginMessage(localWarning + ' ' + remoteWarning)
-      return
-    }
-    const marker = 'end:' + prior.sid + ':' + crypto.randomUUID()
     clearDashboard()
     const { signal } = requests
     $('#login-btn').disabled = true
-    const endLocalSession = () => {
-      // Synchronous even on pagehide. A delayed denial must never clear
-      // credentials that a different login has installed in the meantime.
+    const marker = 'end:' + owner.sid + ':' + crypto.randomUUID()
+    const blockTab = () => {
       try {
-        if (savedSession()?.id !== prior.id) return 'replaced'
+        sessionStorage.setItem(logoutKey, owner.sid)
+        return sessionStorage.getItem(logoutKey) === owner.sid
+      } catch { return false }
+    }
+    let token
+    const endLocalSession = () => {
+      // Only cleanup may read the shared credential without the tab's
+      // restoration check. Verify the departing identity inside the write
+      // lock (or its synchronous fallback), including after a delayed denial.
+      try {
+        if (savedSession()?.id !== owner.id) return 'replaced'
         try { localStorage.setItem(logoutKey, marker) } catch { /* still try removal */ }
-        if (savedSession()?.id !== prior.id) return 'replaced'
+        const prior = savedSession()
+        if (prior?.id !== owner.id) return 'replaced'
+        token = prior.session.access_token
         forgetSession()
         const remaining = savedSession()
-        if (remaining && remaining.id !== prior.id) return 'replaced'
+        if (remaining && remaining.id !== owner.id) return 'replaced'
         if (credentialKeys.every(key => localStorage.getItem(key) === null)) return 'cleared'
-      } catch { /* fall through to the tab-local barrier */ }
-      blockTab()
-      return 'unconfirmed'
+      } catch { /* try the independent tab barrier */ }
+      return blockTab() ? 'blocked' : 'unconfirmed'
     }
     window.addEventListener('pagehide', endLocalSession, { once: true })
     try {
@@ -344,13 +344,18 @@
         return
       }
       const cleared = local === 'cleared'
-      const prefix = (reason ? reason + ' ' : '') + (cleared ? 'Signed out locally.' : localWarning)
+      const warning = localWarning + (local === 'unconfirmed' ? ' This session may return on reload.' : '')
+      const prefix = (reason ? reason + ' ' : '') + (cleared ? 'Signed out locally.' : warning)
+      if (!token) {
+        loginMessage(prefix + ' Server sign-out was not requested because the session could not be verified.')
+        return
+      }
       loginMessage(prefix + ' Requesting server sign-out…', cleared && !reason)
       // Use the departing user's JWT. The high-level signOut helper treats
       // some 401/403/404 responses as successful local removal.
       let confirmed = false
       try {
-        const { error } = await withAuth(auth => auth.admin.signOut(prior.session.access_token, 'global'))
+        const { error } = await withAuth(auth => auth.admin.signOut(token, 'global'))
         confirmed = !error
       } catch { /* report unconfirmed revocation */ }
       if (signal.aborted) return
