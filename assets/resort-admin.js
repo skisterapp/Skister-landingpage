@@ -3,49 +3,133 @@
   const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImF5b21oYXBremNrYmhnd3hlbndyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzE2MDU5NzEsImV4cCI6MjA4NzE4MTk3MX0.z5ZOt2q6wG75jgr2qM9cSguDAwrq9scwt6YzRlXuKO8'
   const EDGE = SUPABASE_URL + '/functions/v1/make-server-080ebf84'
 
-  // Keep the existing Supabase storage key. A logout marker survives reloads
-  // and blocks late refreshes until a new password sign-in succeeds.
+  // Share the normal CMS session, never the SDK's in-flight writes. A local
+  // generation is an AbortSignal. Across tabs a password login has a unique
+  // ticket and a signed-in session has the stable (sub, session_id) pair.
   const authKey = 'sb-' + new URL(SUPABASE_URL).hostname.split('.')[0] + '-auth-token'
   const logoutKey = authKey + '-cms-logout'
+  const loginKey = authKey + '-cms-login'
   const logoutWarning = 'Signed out locally. Server sign-out could not be confirmed. Other sessions may still be active.'
-  let loginMarker
-  let logoutSession = null
-  let loggingOut = false
-  let revocationConfirmed = false
+  const expired = 'Session expired. Sign in again.'
+  const changed = () => new DOMException('Session changed', 'AbortError')
+  const commit = fn => navigator.locks.request(authKey + '-cms-write', fn)
   let requests = new AbortController()
-  const blocked = () => {
-    const marker = localStorage.getItem(logoutKey)
-    return marker !== null && marker !== loginMarker
+  let active = null
+  let pending = null
+  let renewal, expiry
+
+  // Decode only for cache coherence. Edge validates the JWT and CMS role.
+  function identify(session) {
+    try {
+      const encoded = session.access_token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
+      const { sub, session_id: sid, exp } = JSON.parse(atob(encoded))
+      if (!sub || sub !== session.user.id || typeof sid !== 'string' || !sid ||
+          !Number.isSafeInteger(exp) || !session.refresh_token) return null
+      return { id: JSON.stringify([sub, sid]), expires: exp * 1000, session }
+    } catch { return null }
   }
+
+  function stored() {
+    try {
+      if (localStorage.getItem(logoutKey) !== null) return null
+      return identify(JSON.parse(localStorage.getItem(authKey)))
+    } catch { return null }
+  }
+
   function forgetSession() {
     for (const suffix of ['', '-user', '-code-verifier']) localStorage.removeItem(authKey + suffix)
   }
-  const storage = {
-    getItem(key) {
-      // Only the SDK's pending signOut needs the previous session.
-      if (loggingOut && key === authKey) return logoutSession
-      return blocked() ? null : localStorage.getItem(key)
-    },
-    setItem(key, value) {
-      if (!loggingOut && !blocked()) localStorage.setItem(key, value)
-    },
-    removeItem(key) {
-      if (!loggingOut && !blocked()) localStorage.removeItem(key)
-    },
+
+  // Auth runs in memory per operation. No delayed SDK save, remove, retry or
+  // broadcast can publish a result to the next administrator's storage.
+  async function withAuth(operation) {
+    const { auth } = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false,
+        storageKey: authKey + '-' + crypto.randomUUID() },
+      global: { fetch: (url, opts) => fetch(url, { ...opts, signal: AbortSignal.timeout(12000) }) },
+    })
+    try { return await operation(auth) } finally { await auth.dispose?.() }
   }
-  if (blocked()) forgetSession()
-  const supa = window.supabase?.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-    auth: { storage, storageKey: authKey, detectSessionInUrl: false },
-    // The SDK treats some non-2xx sign-outs as local success.
-    global: { fetch: async (url, options) => {
-      if (!loggingOut || String(url).split('?')[0] !== SUPABASE_URL + '/auth/v1/logout') return fetch(url, options)
-      const response = await fetch(url, { ...options, signal: AbortSignal.timeout(12000) })
-      revocationConfirmed = response.ok
-      return response
-    } },
-  })
+
+  function expire(value) {
+    // Drop only the rejected credentials. A newer rotation or login wins.
+    clearDashboard()
+    loginMessage(expired)
+    return commit(() => {
+      if (stored()?.session.access_token === value.session.access_token) forgetSession()
+    })
+  }
+
+  function current(owner, allowExpired = false) {
+    if (!owner || active !== owner || owner.signal.aborted) throw changed()
+    const value = stored()
+    if (value?.id !== owner.id) {
+      clearDashboard()
+      loginMessage('Session changed. Sign in again.')
+      throw changed()
+    }
+    if (!allowExpired && value.expires <= Date.now()) {
+      expire(value).catch(() => {})
+      throw changed()
+    }
+    return value
+  }
+
+  function renew(owner) {
+    refresh(owner).catch(() => {
+      if (active === owner) {
+        clearDashboard()
+        loginMessage('Could not renew this session. Sign in again.')
+      }
+    })
+  }
+
+  function schedule(owner) {
+    const value = current(owner)
+    clearTimeout(renewal)
+    clearTimeout(expiry)
+    const remaining = value.expires - Date.now()
+    if (owner.retryAt && remaining > 60000) owner.retryAt = 0
+    renewal = setTimeout(() => renew(owner), Math.max(1000, remaining - 60000, (owner.retryAt || 0) - Date.now()))
+    expiry = setTimeout(reconcile, remaining + 1)
+  }
+
+  // Serialize rotations per session, independently of password login/logout.
+  // Never hold the shared write lock while waiting for Auth.
+  async function refresh(owner) {
+    return navigator.locks.request(authKey + '-refresh-' + owner.id, async () => {
+      const previous = current(owner, !cmsRole)
+      if (previous.expires > Date.now() + 60000) return schedule(owner)
+      let next
+      try {
+        const { data, error } = await withAuth(auth => auth.refreshSession({
+          refresh_token: previous.session.refresh_token,
+        }))
+        if (error) throw error
+        next = identify(data.session)
+      } catch (error) {
+        if (!error.status || error.status >= 500 || error.status === 429) {
+          owner.retryAt = Date.now() + 10000
+          schedule(owner)
+          return
+        }
+      }
+      await commit(() => {
+        const latest = current(owner, !cmsRole)
+        if (latest.session.refresh_token !== previous.session.refresh_token) return schedule(owner)
+        if (next?.id !== owner.id || next.expires <= Date.now()) {
+          forgetSession()
+          clearDashboard()
+          loginMessage(expired)
+          throw changed()
+        }
+        localStorage.setItem(authKey, JSON.stringify(next.session))
+        schedule(owner)
+      })
+    })
+  }
+
   let cmsRole = null
-  let cmsUserId = null
   let currentPage = 'dashboard'
   let chartInstances = []
 
@@ -67,19 +151,16 @@
   }
 
   async function api(path, opts) {
-    if (!supa) throw new Error('Supabase not loaded')
-    const { signal } = requests
-    signal.throwIfAborted()
-    const { data: { session } } = await supa.auth.getSession()
-    signal.throwIfAborted()
-    if (!session?.access_token || loggingOut || blocked() || !cmsUserId || session.user?.id !== cmsUserId) {
-      throw Object.assign(new Error('Session changed'), { status: 401 })
-    }
+    const owner = active
+    const { session } = current(owner)
     const headers = Object.assign({ Authorization: 'Bearer ' + session.access_token, apikey: SUPABASE_ANON_KEY }, opts?.headers || {})
-    const res = await fetch(EDGE + path, Object.assign({}, opts, { headers, signal, cache: 'no-store' }))
+    const res = await fetch(EDGE + path, Object.assign({}, opts, { headers, signal: owner.signal, cache: 'no-store' }))
     const text = await res.text()
-    signal.throwIfAborted()
-    if (blocked()) throw new DOMException('Session ended', 'AbortError')
+    const latest = current(owner)
+    if (res.status === 401 && latest.session.access_token === session.access_token) {
+      await expire(latest)
+      throw changed()
+    }
     let json = {}
     try { json = text ? JSON.parse(text) : {} } catch { throw new Error('Invalid server response') }
     if (!res.ok) throw Object.assign(new Error(json.error || res.statusText || 'Request failed'), { status: res.status })
@@ -102,7 +183,8 @@
   }
 
   function switchPage(page) {
-    if (!cmsUserId || cmsRole !== 'admin' || blocked()) return
+    if (!active || cmsRole !== 'admin') return
+    try { current(active) } catch { return }
     if (currentPage === 'reports') content.replaceChildren()
     currentPage = page
     document.querySelectorAll('.nav-link[data-page]').forEach((el) => {
@@ -155,11 +237,12 @@
     requests.abort()
     requests = new AbortController()
     cmsRole = null
-    cmsUserId = null
-    loginMarker = undefined
+    active = pending = null
+    clearTimeout(renewal)
+    clearTimeout(expiry)
     $('#login-email').value = ''
     $('#login-password').value = ''
-    $('#login-btn').disabled = loggingOut
+    $('#login-btn').disabled = false
     destroyCharts()
     resortsState = { q: '', sort: 'name', page: 1 }
     for (const el of [content, topbarActions, pageTitle, $('#user-bar'), $('#toast'),
@@ -170,39 +253,52 @@
   }
 
   async function logout(reason = '') {
-    if (loggingOut) return
-    loggingOut = true
-    revocationConfirmed = false
-    clearDashboard()
+    if (!active) return
+    let prior
+    try { prior = current(active) } catch { return }
     const marker = crypto.randomUUID()
-    try {
-      // Remove durable credentials before any network wait, including a tab
-      // close or reload during logout. Never restore the old session on error.
-      logoutSession = localStorage.getItem(authKey)
+    clearDashboard()
+    const { signal } = requests
+    $('#login-btn').disabled = true
+    const endLocalSession = () => {
+      if (stored()?.id !== prior.id) return false
       try { localStorage.setItem(logoutKey, marker) } finally { forgetSession() }
+      return true
+    }
+    // Serialize with login and refresh. If navigation interrupts the lock
+    // request, leave the same durable barrier before this document is frozen.
+    window.addEventListener('pagehide', endLocalSession, { once: true })
+    try {
+      if (!await commit(endLocalSession)) return
       loginMessage('Signed out locally. Requesting server sign-out…', true)
-      const { error } = await supa.auth.signOut()
-      if (error || !revocationConfirmed) throw new Error('Unconfirmed logout')
-      if (localStorage.getItem(logoutKey) === marker) {
+      // Same endpoint and user JWT as auth.signOut(), retaining 401/403/404
+      // errors that the high-level helper treats as successful local removal.
+      const { error } = await withAuth(auth => auth.admin.signOut(prior.session.access_token, 'global'))
+      if (error) throw error
+      await commit(() => {
+        if (signal.aborted || localStorage.getItem(logoutKey) !== marker) return
         localStorage.setItem(logoutKey, 'confirmed')
         loginMessage(reason || 'Signed out locally. Server sign-out succeeded.', !reason)
-      }
+      })
     } catch {
-      loginMessage((reason ? reason + ' ' : '') + logoutWarning)
+      if (!signal.aborted && localStorage.getItem(logoutKey) === marker) {
+        loginMessage((reason ? reason + ' ' : '') + logoutWarning)
+      }
     } finally {
-      logoutSession = null
-      loggingOut = false
-      $('#login-btn').disabled = false
+      window.removeEventListener('pagehide', endLocalSession)
+      if (!signal.aborted) $('#login-btn').disabled = false
     }
   }
 
-  async function afterLogin(session, signal) {
+  async function activate(value, signal) {
     signal.throwIfAborted()
-    if (!session?.user?.id || blocked()) throw new Error('Sign in again.')
-    cmsUserId = session.user.id
+    const owner = { id: value.id, signal }
+    active = owner
+    if (value.expires <= Date.now() + 60000) await refresh(owner)
+    schedule(owner)
     const me = await api('/landing-cms/me')
-    signal.throwIfAborted()
-    if (me.userId !== cmsUserId || me.role !== 'admin') {
+    const { session } = current(owner)
+    if (me.userId !== session.user.id || me.role !== 'admin') {
       await logout('Admin access required.')
       return
     }
@@ -212,10 +308,15 @@
     switchPage(location.hash === '#reports' ? 'reports' : 'dashboard')
   }
 
+  function ownsLogin(ticket) {
+    return pending === ticket && localStorage.getItem(loginKey) === ticket.key &&
+      localStorage.getItem(logoutKey) === ticket.marker && stored()?.id === ticket.before
+  }
+
   $('#login-form')?.addEventListener('submit', async (e) => {
     e.preventDefault()
     const btn = $('#login-btn')
-    if (loggingOut || btn.disabled || !supa) return
+    if (btn.disabled || !window.supabase) return
     const email = $('#login-email').value.trim()
     const password = $('#login-password').value
     clearDashboard()
@@ -223,14 +324,25 @@
     loginMessage('')
     btn.disabled = true
     try {
-      loginMarker = localStorage.getItem(logoutKey)
-      const { data, error } = await supa.auth.signInWithPassword({ email, password })
+      const ticket = { key: crypto.randomUUID(), marker: localStorage.getItem(logoutKey), before: stored()?.id }
+      await commit(() => {
+        signal.throwIfAborted()
+        if (ticket.marker !== localStorage.getItem(logoutKey) || ticket.before !== stored()?.id) throw changed()
+        pending = ticket
+        localStorage.setItem(loginKey, ticket.key)
+      })
+      const { data, error } = await withAuth(auth => auth.signInWithPassword({ email, password }))
       signal.throwIfAborted()
       if (error) throw error
-      if (loginMarker !== localStorage.getItem(logoutKey)) throw new Error('Session changed. Sign in again.')
-      localStorage.removeItem(logoutKey)
-      loginMarker = undefined
-      await afterLogin(data.session, signal)
+      const value = identify(data.session)
+      if (!value || value.expires <= Date.now()) throw new Error('Invalid session. Sign in again.')
+      await commit(() => {
+        if (!ownsLogin(ticket)) throw changed()
+        localStorage.setItem(authKey, JSON.stringify(value.session))
+        localStorage.removeItem(logoutKey)
+        pending = null
+      })
+      await activate(value, signal)
     } catch (ex) {
       if (!signal.aborted) {
         clearDashboard()
@@ -241,13 +353,22 @@
     }
   })
 
-  supa?.auth.onAuthStateChange((_event, session) => {
-    if (cmsUserId && session?.user?.id !== cmsUserId) clearDashboard()
-  })
+  // Always re-read storage, including nonempty replacements. Delayed events
+  // are hints, never authorization. This path does not need BroadcastChannel.
+  function reconcile() {
+    try {
+      if (pending && !ownsLogin(pending)) clearDashboard()
+      if (active) schedule(active)
+    } catch { clearDashboard() }
+  }
   window.addEventListener('storage', event => {
-    if ((event.key === logoutKey && event.newValue !== null) || event.key === null ||
-        (event.key === authKey && !event.newValue && cmsUserId)) clearDashboard()
+    if (!active && !pending && (event.key === null || (event.key === logoutKey && event.newValue))) {
+      clearDashboard()
+    }
+    if ([authKey, logoutKey, loginKey, null].includes(event.key)) reconcile()
   })
+  window.addEventListener('focus', reconcile)
+  document.addEventListener('visibilitychange', reconcile)
   window.addEventListener('pagehide', clearDashboard)
   window.addEventListener('pageshow', event => {
     if (event.persisted) init()
@@ -602,6 +723,7 @@
   }
 
   async function handleApprove(requestId) {
+    const owner = active
     const row = await api('/ski-resorts/admin/pending?status=pending').then((d) => (d.requests || []).find((r) => r.id === requestId))
     if (!row) return
     let dupHtml = ''
@@ -612,6 +734,7 @@
       }
     } catch (_) { /* ignore */ }
 
+    try { current(owner) } catch { return }
     openModal('Approve request', `
       ${dupHtml}
       <div class="form-group"><label>Mode</label><select id="approve-mode">
@@ -711,7 +834,9 @@
     $('#import-file').addEventListener('change', async (e) => {
       const file = e.target.files?.[0]
       if (!file) return
+      const input = e.target
       const text = await file.text()
+      if (!input.isConnected) return
       parsedRows = file.name.endsWith('.csv') ? parseCsv(text) : JSON.parse(text)
       if (!Array.isArray(parsedRows)) parsedRows = parsedRows.resorts || []
       const preview = await api('/ski-resorts/admin/import/preview', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rows: parsedRows }) })
@@ -744,12 +869,14 @@
   }
 
   async function renderAnalytics() {
+    const owner = active
     content.innerHTML = '<div class="loading">Loading analytics…</div>'
     try {
       const [homeData, platformData] = await Promise.all([
         api('/ski-resorts/admin/analytics/home-resorts'),
         api('/ski-resorts/admin/analytics/platform').catch(() => null),
       ])
+      current(owner)
       const rows = homeData.topHomeResorts || []
       const platform = platformData?.stats
       content.innerHTML = `
@@ -872,16 +999,20 @@
   }
 
   async function init() {
+    clearDashboard()
     const { signal } = requests
-    if (!supa) return loginMessage('Supabase client failed to load.')
-    if (blocked()) {
-      clearDashboard()
-      if (localStorage.getItem(logoutKey) !== 'confirmed') loginMessage(logoutWarning)
-      return
+    if (!window.supabase || !navigator.locks) {
+      $('#login-btn').disabled = true
+      return loginMessage('Secure sign-in is unavailable in this browser.')
     }
     try {
-      const { data: { session } } = await supa.auth.getSession()
-      if (session) await afterLogin(session, signal)
+      const marker = localStorage.getItem(logoutKey)
+      if (marker !== null) {
+        if (marker !== 'confirmed') loginMessage(logoutWarning)
+        return
+      }
+      const value = stored()
+      if (value) await activate(value, signal)
     } catch (err) {
       if (!signal.aborted) {
         clearDashboard()
