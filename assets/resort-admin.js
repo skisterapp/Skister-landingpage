@@ -3,7 +3,47 @@
   const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImF5b21oYXBremNrYmhnd3hlbndyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzE2MDU5NzEsImV4cCI6MjA4NzE4MTk3MX0.z5ZOt2q6wG75jgr2qM9cSguDAwrq9scwt6YzRlXuKO8'
   const EDGE = SUPABASE_URL + '/functions/v1/make-server-080ebf84'
 
-  let supa = window.supabase ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null
+  // Keep the existing Supabase storage key. A logout marker survives reloads
+  // and blocks late refreshes until a new password sign-in succeeds.
+  const authKey = 'sb-' + new URL(SUPABASE_URL).hostname.split('.')[0] + '-auth-token'
+  const logoutKey = authKey + '-cms-logout'
+  const logoutWarning = 'Signed out locally. Server sign-out could not be confirmed. Other sessions may still be active.'
+  let loginMarker
+  let logoutSession = null
+  let loggingOut = false
+  let revocationConfirmed = false
+  let requests = new AbortController()
+  const blocked = () => {
+    const marker = localStorage.getItem(logoutKey)
+    return marker !== null && marker !== loginMarker
+  }
+  function forgetSession() {
+    for (const suffix of ['', '-user', '-code-verifier']) localStorage.removeItem(authKey + suffix)
+  }
+  const storage = {
+    getItem(key) {
+      // Only the SDK's pending signOut needs the previous session.
+      if (loggingOut && key === authKey) return logoutSession
+      return blocked() ? null : localStorage.getItem(key)
+    },
+    setItem(key, value) {
+      if (!loggingOut && !blocked()) localStorage.setItem(key, value)
+    },
+    removeItem(key) {
+      if (!loggingOut && !blocked()) localStorage.removeItem(key)
+    },
+  }
+  if (blocked()) forgetSession()
+  const supa = window.supabase?.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    auth: { storage, storageKey: authKey, detectSessionInUrl: false },
+    // The SDK treats some non-2xx sign-outs as local success.
+    global: { fetch: async (url, options) => {
+      if (!loggingOut || String(url).split('?')[0] !== SUPABASE_URL + '/auth/v1/logout') return fetch(url, options)
+      const response = await fetch(url, { ...options, signal: AbortSignal.timeout(12000) })
+      revocationConfirmed = response.ok
+      return response
+    } },
+  })
   let cmsRole = null
   let cmsUserId = null
   let currentPage = 'dashboard'
@@ -28,14 +68,18 @@
 
   async function api(path, opts) {
     if (!supa) throw new Error('Supabase not loaded')
+    const { signal } = requests
+    signal.throwIfAborted()
     const { data: { session } } = await supa.auth.getSession()
-    if (!session?.access_token) throw new Error('No session. Sign in again.')
-    if (path === '/landing-cms/report-inbox' && (!cmsUserId || session.user?.id !== cmsUserId)) {
+    signal.throwIfAborted()
+    if (!session?.access_token || loggingOut || blocked() || !cmsUserId || session.user?.id !== cmsUserId) {
       throw Object.assign(new Error('Session changed'), { status: 401 })
     }
     const headers = Object.assign({ Authorization: 'Bearer ' + session.access_token, apikey: SUPABASE_ANON_KEY }, opts?.headers || {})
-    const res = await fetch(EDGE + path, Object.assign({}, opts, { headers }))
+    const res = await fetch(EDGE + path, Object.assign({}, opts, { headers, signal, cache: 'no-store' }))
     const text = await res.text()
+    signal.throwIfAborted()
+    if (blocked()) throw new DOMException('Session ended', 'AbortError')
     let json = {}
     try { json = text ? JSON.parse(text) : {} } catch { throw new Error('Invalid server response') }
     if (!res.ok) throw Object.assign(new Error(json.error || res.statusText || 'Request failed'), { status: res.status })
@@ -58,6 +102,7 @@
   }
 
   function switchPage(page) {
+    if (!cmsUserId || cmsRole !== 'admin' || blocked()) return
     if (currentPage === 'reports') content.replaceChildren()
     currentPage = page
     document.querySelectorAll('.nav-link[data-page]').forEach((el) => {
@@ -99,16 +144,68 @@
     else if (page === 'settings') renderSettings()
   }
 
-  async function afterLogin() {
+  function loginMessage(message, info = false) {
+    const box = $('#login-error')
+    box.setAttribute('role', info ? 'status' : 'alert')
+    box.className = info ? 'sub' : 'login-error' + (message ? ' show' : '')
+    box.textContent = message
+  }
+
+  function clearDashboard() {
+    requests.abort()
+    requests = new AbortController()
+    cmsRole = null
+    cmsUserId = null
+    loginMarker = undefined
+    $('#login-email').value = ''
+    $('#login-password').value = ''
+    $('#login-btn').disabled = loggingOut
+    destroyCharts()
+    resortsState = { q: '', sort: 'name', page: 1 }
+    for (const el of [content, topbarActions, pageTitle, $('#user-bar'), $('#toast'),
+      $('#modal-title'), $('#modal-body'), $('#modal-footer')]) el.replaceChildren()
+    $('#modal').classList.add('hidden')
+    $('#toast').classList.add('hidden')
+    showLogin()
+  }
+
+  async function logout(reason = '') {
+    if (loggingOut) return
+    loggingOut = true
+    revocationConfirmed = false
+    clearDashboard()
+    const marker = crypto.randomUUID()
+    try {
+      // Remove durable credentials before any network wait, including a tab
+      // close or reload during logout. Never restore the old session on error.
+      logoutSession = localStorage.getItem(authKey)
+      try { localStorage.setItem(logoutKey, marker) } finally { forgetSession() }
+      loginMessage('Signed out locally. Requesting server sign-out…', true)
+      const { error } = await supa.auth.signOut()
+      if (error || !revocationConfirmed) throw new Error('Unconfirmed logout')
+      if (localStorage.getItem(logoutKey) === marker) {
+        localStorage.setItem(logoutKey, 'confirmed')
+        loginMessage(reason || 'Signed out locally. Server sign-out succeeded.', !reason)
+      }
+    } catch {
+      loginMessage((reason ? reason + ' ' : '') + logoutWarning)
+    } finally {
+      logoutSession = null
+      loggingOut = false
+      $('#login-btn').disabled = false
+    }
+  }
+
+  async function afterLogin(session, signal) {
+    signal.throwIfAborted()
+    if (!session?.user?.id || blocked()) throw new Error('Sign in again.')
+    cmsUserId = session.user.id
     const me = await api('/landing-cms/me')
-    if (me.role !== 'admin') {
-      const err = $('#login-error')
-      err.textContent = 'Admin access required. Add your user id to LANDING_CMS_BOOTSTRAP_ADMIN_IDS in Supabase Edge secrets.'
-      err.classList.add('show')
-      await supa.auth.signOut()
+    signal.throwIfAborted()
+    if (me.userId !== cmsUserId || me.role !== 'admin') {
+      await logout('Admin access required.')
       return
     }
-    cmsUserId = me.userId
     cmsRole = me.role
     $('#user-bar').textContent = me.email || me.userId
     showApp()
@@ -118,44 +215,44 @@
   $('#login-form')?.addEventListener('submit', async (e) => {
     e.preventDefault()
     const btn = $('#login-btn')
-    const err = $('#login-error')
-    err.classList.remove('show')
+    if (loggingOut || btn.disabled || !supa) return
+    const email = $('#login-email').value.trim()
+    const password = $('#login-password').value
+    clearDashboard()
+    const { signal } = requests
+    loginMessage('')
     btn.disabled = true
     try {
-      const email = $('#login-email').value.trim()
-      const password = $('#login-password').value
-      const { error } = await supa.auth.signInWithPassword({ email, password })
+      loginMarker = localStorage.getItem(logoutKey)
+      const { data, error } = await supa.auth.signInWithPassword({ email, password })
+      signal.throwIfAborted()
       if (error) throw error
-      await afterLogin()
+      if (loginMarker !== localStorage.getItem(logoutKey)) throw new Error('Session changed. Sign in again.')
+      localStorage.removeItem(logoutKey)
+      loginMarker = undefined
+      await afterLogin(data.session, signal)
     } catch (ex) {
-      err.textContent = ex.message || 'Sign in failed'
-      err.classList.add('show')
+      if (!signal.aborted) {
+        clearDashboard()
+        loginMessage(ex.message || 'Sign in failed')
+      }
+    } finally {
+      if (!signal.aborted) btn.disabled = false
     }
-    btn.disabled = false
   })
-
-  function clearInbox() {
-    if (currentPage === 'reports') content.replaceChildren()
-  }
 
   supa?.auth.onAuthStateChange((_event, session) => {
-    if (cmsUserId && session?.user?.id !== cmsUserId) {
-      clearInbox()
-      cmsUserId = null
-      showLogin()
-    }
+    if (cmsUserId && session?.user?.id !== cmsUserId) clearDashboard()
   })
-  window.addEventListener('pagehide', clearInbox)
+  window.addEventListener('storage', event => {
+    if ((event.key === logoutKey && event.newValue !== null) || event.key === null ||
+        (event.key === authKey && !event.newValue && cmsUserId)) clearDashboard()
+  })
+  window.addEventListener('pagehide', clearDashboard)
   window.addEventListener('pageshow', event => {
-    if (event.persisted && currentPage === 'reports' && cmsUserId) switchPage('reports')
+    if (event.persisted) init()
   })
-
-  $('#logout-btn')?.addEventListener('click', async () => {
-    clearInbox()
-    await supa.auth.signOut()
-    cmsRole = null
-    showLogin()
-  })
+  $('#logout-btn')?.addEventListener('click', () => logout())
 
   document.querySelectorAll('.nav-link[data-page]').forEach((btn) => {
     btn.addEventListener('click', () => switchPage(btn.getAttribute('data-page')))
@@ -230,6 +327,7 @@
         }))
       }
     } catch (err) {
+      if (err.name === 'AbortError') return
       content.innerHTML = '<div class="card"><div class="card-body">' + esc(err.message) + '</div></div>'
     }
   }
@@ -301,6 +399,7 @@
       $('#prev-page')?.addEventListener('click', () => { resortsState.page--; loadResortsTable() })
       $('#next-page')?.addEventListener('click', () => { resortsState.page++; loadResortsTable() })
     } catch (err) {
+      if (err.name === 'AbortError') return
       wrap.innerHTML = '<p class="badge badge-rejected">' + esc(err.message) + '</p>'
     }
   }
@@ -381,6 +480,7 @@
     nameInput?.addEventListener('input', () => {
       clearTimeout(dupTimer)
       dupTimer = setTimeout(async () => {
+        if (!nameInput.isConnected) return
         const name = nameInput.value.trim()
         if (name.length < 2) return
         try {
@@ -404,6 +504,7 @@
         if (!files?.length || !id) return
         for (const file of files) {
           const b64 = await fileToBase64(file)
+          if (!input.isConnected) return
           await api('/ski-resorts/admin/upload-image', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -440,6 +541,7 @@
         toast('Resort saved — live in mobile app on next refresh')
         switchPage('resorts')
       } catch (err) {
+        if (err.name === 'AbortError') return
         toast(err.message, true)
       }
     })
@@ -453,6 +555,7 @@
       toast('Resorts merged')
       switchPage('resorts')
     } catch (err) {
+      if (err.name === 'AbortError') return
       toast(err.message, true)
     }
   }
@@ -493,6 +596,7 @@
       content.querySelectorAll('[data-reject]').forEach((btn) => btn.addEventListener('click', () => handleReject(btn.getAttribute('data-reject'))))
       content.querySelectorAll('[data-delete]').forEach((btn) => btn.addEventListener('click', () => handleDeleteRequest(btn.getAttribute('data-delete'))))
     } catch (err) {
+      if (err.name === 'AbortError') return
       content.innerHTML = '<div class="card"><div class="card-body">' + esc(err.message) + '</div></div>'
     }
   }
@@ -541,6 +645,7 @@
         toast('Request approved')
         renderPending()
       } catch (err) {
+        if (err.name === 'AbortError') return
         toast(err.message, true)
       }
     })
@@ -558,6 +663,7 @@
       toast('Request rejected')
       renderPending()
     } catch (err) {
+      if (err.name === 'AbortError') return
       toast(err.message, true)
     }
   }
@@ -569,6 +675,7 @@
       toast('Deleted')
       renderPending()
     } catch (err) {
+      if (err.name === 'AbortError') return
       toast(err.message, true)
     }
   }
@@ -586,6 +693,7 @@
           return `<tr><td>${esc(r.name)}</td><td>${esc(r.slug)}</td><td>${esc(r.region_id)}</td></tr>`
         }).join('')}</tbody></table></div></div>`
     } catch (err) {
+      if (err.name === 'AbortError') return
       content.innerHTML = '<div class="card"><div class="card-body">' + esc(err.message) + '</div></div>'
     }
   }
@@ -617,6 +725,7 @@
         $('#import-report').textContent = JSON.stringify(report.report, null, 2)
         toast('Import complete')
       } catch (err) {
+        if (err.name === 'AbortError') return
         toast(err.message, true)
       }
     })
@@ -655,6 +764,7 @@
         <table><thead><tr><th>Resort</th><th>Users</th><th>Searches</th></tr></thead>
         <tbody>${rows.map((r) => `<tr><td>${esc(r.official_name)}</td><td>${r.home_selection_count ?? 0}</td><td>${r.search_hit_count ?? 0}</td></tr>`).join('')}</tbody></table></div></div>`
     } catch (err) {
+      if (err.name === 'AbortError') return
       content.innerHTML = '<div class="card"><div class="card-body">' + esc(err.message) + '</div></div>'
     }
   }
@@ -671,6 +781,7 @@
           return `<tr><td>${esc(r.name)}</td><td>${esc(resort?.official_name || r.resort_id)}</td><td>${r.member_count ?? 0}</td><td>${esc(r.slug)}</td></tr>`
         }).join('')}</tbody></table>` : '<p style="color:var(--text-muted)">No communities yet.</p>'}</div></div>`
     } catch (err) {
+      if (err.name === 'AbortError') return
       content.innerHTML = '<div class="card"><div class="card-body">' + esc(err.message) + '</div></div>'
     }
   }
@@ -685,6 +796,7 @@
         <tbody>${rows.map((r) => `<tr><td>${esc(r.name)}</td><td>${esc(r.ski_resorts?.official_name || '')}</td><td>${r.member_count ?? 0}</td><td>${r.is_verified ? 'Yes' : 'No'}</td><td>${r.is_featured ? 'Yes' : 'No'}</td></tr>`).join('')}</tbody></table>` : '<p style="color:var(--text-muted)">No clubs yet.</p>'}
       </div></div>`
     } catch (err) {
+      if (err.name === 'AbortError') return
       content.innerHTML = '<div class="card"><div class="card-body">' + esc(err.message) + '</div></div>'
     }
   }
@@ -699,6 +811,7 @@
         <tbody>${rows.map((r) => `<tr><td>${esc(r.title)}</td><td>${esc(r.ski_resorts?.official_name || '')}</td><td>${esc(r.event_type)}</td><td>${esc(new Date(r.starts_at).toLocaleString())}</td><td>${r.attendee_count ?? 0}</td></tr>`).join('')}</tbody></table>` : '<p style="color:var(--text-muted)">No events yet.</p>'}
       </div></div>`
     } catch (err) {
+      if (err.name === 'AbortError') return
       content.innerHTML = '<div class="card"><div class="card-body">' + esc(err.message) + '</div></div>'
     }
   }
@@ -745,6 +858,7 @@
         })
       })
     } catch (err) {
+      if (err.name === 'AbortError') return
       content.innerHTML = '<div class="card"><div class="card-body">' + esc(err.message) + '</div></div>'
     }
   }
@@ -758,22 +872,21 @@
   }
 
   async function init() {
-    if (!supa) {
-      $('#login-error').textContent = 'Supabase client failed to load.'
-      $('#login-error').classList.add('show')
+    const { signal } = requests
+    if (!supa) return loginMessage('Supabase client failed to load.')
+    if (blocked()) {
+      clearDashboard()
+      if (localStorage.getItem(logoutKey) !== 'confirmed') loginMessage(logoutWarning)
       return
     }
-    const { data: { session } } = await supa.auth.getSession()
-    if (session) {
-      try {
-        await afterLogin()
-      } catch (err) {
-        showLogin()
-        $('#login-error').textContent = err.message
-        $('#login-error').classList.add('show')
+    try {
+      const { data: { session } } = await supa.auth.getSession()
+      if (session) await afterLogin(session, signal)
+    } catch (err) {
+      if (!signal.aborted) {
+        clearDashboard()
+        loginMessage(err.message)
       }
-    } else {
-      showLogin()
     }
   }
 

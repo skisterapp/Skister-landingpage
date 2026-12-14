@@ -46,7 +46,7 @@ function mountReportInbox(content, api, esc) {
     queue.replaceChildren()
     notice.textContent = ({
       401: 'Session expired. Sign in again.', 403: 'You need reviewer approval to open this inbox.',
-      404: 'Case unavailable. Refresh the inbox.', 409: 'This case changed. Refresh and review it again.',
+      404: 'Case unavailable. Refresh the inbox.', 409: 'This case changed. Refresh, open the case and confirm the current evidence before deciding.',
     })[error.status] || 'Unable to confirm the latest state. Refresh before trying again.'
     notice.focus()
   }
@@ -92,7 +92,8 @@ function mountReportInbox(content, api, esc) {
       const data = await request({ action: 'detail', id: row.dataset.id })
       if (!current(n)) return
       notice.textContent = confirmation
-      const { id, version, status, message_id: message } = data
+      const { id, version, status, message_id: message, review_token: reviewToken } = data
+      if (id !== row.dataset.id || !/^[0-9a-f]{64}$/.test(reviewToken)) throw new Error('Review unavailable')
       panel.hidden = false
       panel.innerHTML = `
         <div class="ri-head"><strong>${kind(message)} report #${esc(id.slice(0, 8))}</strong>
@@ -114,7 +115,8 @@ function mountReportInbox(content, api, esc) {
                   <option value="no_violation">Dismiss · No violation</option>
                   <option value="insufficient_evidence">Dismiss · Insufficient evidence</option>
                   <option value="duplicate">Dismiss · Duplicate</option>
-                </select>`}
+                </select>
+                <label class="ri-confirm"><input type="checkbox" required> I reviewed the current evidence for this decision.</label>`}
               <button class="btn btn-primary">${status === 'pending' ? 'Start review' : 'Save decision'}</button>
               <small>Changes affect this case only. Accounts and messages stay unchanged.</small>
             </form>` : ''}
@@ -128,11 +130,12 @@ function mountReportInbox(content, api, esc) {
       if (form) form.onsubmit = async event => {
         event.preventDefault()
         if (!current(n) || form.querySelector('button').disabled) return
+        if (!form.reportValidity()) return
         const decision = form.querySelector('select')?.value || 'start_review'
-        root.querySelectorAll('button,select').forEach(el => { el.disabled = true })
+        root.querySelectorAll('button,select,input').forEach(el => { el.disabled = true })
         notice.textContent = 'Saving…'
         try {
-          const saved = await request({ action: 'decide', id, version, decision })
+          const saved = await request({ action: 'decide', id, version, decision, reviewToken })
           const expected = decision === 'start_review' ? 'under_review' : decision === 'substantiated' ? 'resolved' : 'dismissed'
           if (saved.version !== version + 1 || saved.status !== expected) throw new Error('Unconfirmed decision')
           if (current(n)) load(id, 'Case updated to ' + statuses[saved.status] + '.')

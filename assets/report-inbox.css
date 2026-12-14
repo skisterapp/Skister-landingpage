@@ -34,6 +34,8 @@
 .ri-detail details code { display: block; margin-bottom: .45rem; }
 .ri-detail form { border-block: 1px solid var(--border); padding: 1rem 0; }
 .ri-detail select { width: 100%; padding: .7rem; margin: .4rem 0 .8rem; font: inherit; background: #111; border: 1px solid #555; border-radius: 8px; }
+.ri-detail .ri-confirm { display: flex; align-items: flex-start; gap: .55rem; margin: .15rem 0 1rem; cursor: pointer; }
+.ri-confirm input { margin-top: .18rem; accent-color: var(--primary-light); }
 .ri-detail .btn-primary { background: #5cd99c; color: #091b12; margin-bottom: .35rem; }
 .ri-detail ol { padding-left: 1.2rem; list-style: disc; }
 .ri-detail li { margin: .65rem 0; font-size: .88rem; }
