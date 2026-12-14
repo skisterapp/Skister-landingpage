@@ -14,6 +14,7 @@
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
     <link rel="stylesheet" href="assets/resort-admin.css">
+    <link rel="stylesheet" href="assets/report-inbox.css">
 </head>
 <body>
     <div id="login-view" class="login-wrap">
@@ -51,12 +52,13 @@
                     <button type="button" class="nav-link" data-page="clubs"><i class="fa-solid fa-flag"></i> Clubs</button>
                     <button type="button" class="nav-link" data-page="events"><i class="fa-solid fa-calendar-days"></i> Events</button>
                     <button type="button" class="nav-link" data-page="moderation"><i class="fa-solid fa-shield-halved"></i> Moderation</button>
+                    <button type="button" class="nav-link" data-page="reports"><i aria-hidden="true" class="fa-solid fa-inbox"></i> Report inbox</button>
                     <button type="button" class="nav-link" data-page="settings"><i class="fa-solid fa-gear"></i> Settings</button>
                 </div>
             </nav>
             <div class="sidebar-footer">
                 <a href="admin.html" class="btn btn-secondary btn-block"><i class="fa-solid fa-arrow-left"></i> Main CMS</a>
-                <button type="button" class="btn btn-secondary btn-block" id="logout-btn"><i class="fa-solid fa-right-from-bracket"></i> Sign out</button>
+                <button type="button" class="btn btn-secondary btn-block" id="logout-btn"><i aria-hidden="true" class="fa-solid fa-right-from-bracket"></i> Sign out</button>
             </div>
         </aside>
         <main class="main">
@@ -81,6 +83,7 @@
         </div>
     </div>
 
+    <script src="assets/report-inbox.js"></script>
     <script src="assets/resort-admin.js"></script>
 </body>
 </html>

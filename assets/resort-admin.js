@@ -5,6 +5,7 @@
 
   let supa = window.supabase ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null
   let cmsRole = null
+  let cmsUserId = null
   let currentPage = 'dashboard'
   let chartInstances = []
 
@@ -29,12 +30,15 @@
     if (!supa) throw new Error('Supabase not loaded')
     const { data: { session } } = await supa.auth.getSession()
     if (!session?.access_token) throw new Error('No session. Sign in again.')
+    if (path === '/landing-cms/report-inbox' && (!cmsUserId || session.user?.id !== cmsUserId)) {
+      throw Object.assign(new Error('Session changed'), { status: 401 })
+    }
     const headers = Object.assign({ Authorization: 'Bearer ' + session.access_token, apikey: SUPABASE_ANON_KEY }, opts?.headers || {})
     const res = await fetch(EDGE + path, Object.assign({}, opts, { headers }))
     const text = await res.text()
     let json = {}
     try { json = text ? JSON.parse(text) : {} } catch { throw new Error('Invalid server response') }
-    if (!res.ok) throw new Error(json.error || res.statusText || 'Request failed')
+    if (!res.ok) throw Object.assign(new Error(json.error || res.statusText || 'Request failed'), { status: res.status })
     return json
   }
 
@@ -54,6 +58,7 @@
   }
 
   function switchPage(page) {
+    if (currentPage === 'reports') content.replaceChildren()
     currentPage = page
     document.querySelectorAll('.nav-link[data-page]').forEach((el) => {
       el.classList.toggle('active', el.getAttribute('data-page') === page)
@@ -71,6 +76,7 @@
       clubs: 'Ski Clubs',
       events: 'Ski Network Events',
       moderation: 'Moderation',
+      reports: 'Report inbox',
       settings: 'Settings',
       editor: 'Ski Resort Editor',
     }
@@ -89,6 +95,7 @@
     else if (page === 'clubs') renderClubs()
     else if (page === 'events') renderEvents()
     else if (page === 'moderation') renderModeration()
+    else if (page === 'reports') mountReportInbox(content, api, esc)
     else if (page === 'settings') renderSettings()
   }
 
@@ -101,10 +108,11 @@
       await supa.auth.signOut()
       return
     }
+    cmsUserId = me.userId
     cmsRole = me.role
     $('#user-bar').textContent = me.email || me.userId
     showApp()
-    switchPage('dashboard')
+    switchPage(location.hash === '#reports' ? 'reports' : 'dashboard')
   }
 
   $('#login-form')?.addEventListener('submit', async (e) => {
@@ -126,7 +134,24 @@
     btn.disabled = false
   })
 
+  function clearInbox() {
+    if (currentPage === 'reports') content.replaceChildren()
+  }
+
+  supa?.auth.onAuthStateChange((_event, session) => {
+    if (cmsUserId && session?.user?.id !== cmsUserId) {
+      clearInbox()
+      cmsUserId = null
+      showLogin()
+    }
+  })
+  window.addEventListener('pagehide', clearInbox)
+  window.addEventListener('pageshow', event => {
+    if (event.persisted && currentPage === 'reports' && cmsUserId) switchPage('reports')
+  })
+
   $('#logout-btn')?.addEventListener('click', async () => {
+    clearInbox()
     await supa.auth.signOut()
     cmsRole = null
     showLogin()
