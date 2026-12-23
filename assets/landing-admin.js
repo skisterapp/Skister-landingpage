@@ -52,8 +52,9 @@ const SECTION_ANCHORS = {
     modal: ''
 };
 
+function isLegacyCmsKey(key) { return key === 'nav.roadmap' || key === 'footer.roadmap' || key.startsWith('roadmap.'); }
 const ALL_KEYS = [
-    'nav.howItWorks', 'nav.features', 'nav.faq', 'nav.blog', 'nav.contact', 'nav.download',
+    'nav.howItWorks', 'nav.features', 'nav.tools', 'nav.faq', 'nav.blog', 'nav.contact', 'nav.download',
     'hero.title', 'hero.tagline', 'hero.subtitle', 'hero.emailPlaceholder', 'hero.submitBtn', 'hero.waitlistInfo',
     'messages.success', 'messages.duplicate', 'messages.error', 'messages.serverError',
     'onboarding.title', 'onboarding.subtitle',
@@ -78,7 +79,7 @@ const ALL_KEYS = [
     'download.badge', 'download.hint',
     'faq.title', 'faq.q1', 'faq.a1', 'faq.q2', 'faq.a2', 'faq.q3', 'faq.a3', 'faq.q4', 'faq.a4', 'faq.q5', 'faq.a5', 'faq.q6', 'faq.a6', 'faq.q7', 'faq.a7',
     'disclaimer.title', 'disclaimer.text',
-    'footer.product', 'footer.features', 'footer.howItWorks', 'footer.faq', 'footer.download', 'footer.feedback',
+    'footer.product', 'footer.tools', 'footer.features', 'footer.howItWorks', 'footer.faq', 'footer.download', 'footer.feedback',
     'footer.legal', 'footer.privacy', 'footer.terms', 'footer.support', 'footer.contact', 'footer.help', 'footer.admin',
     'footer.tagline', 'footer.rights', 'footer.madewith',
     'modal.privacy.title', 'modal.privacy.intro', 'modal.privacy.p1', 'modal.privacy.collection', 'modal.privacy.collectionText',
@@ -644,6 +645,7 @@ function getTranslationOverridesOnly(translations, defaults) {
             cleaned[key] = value;
         });
         Object.keys(pack).forEach(function (key) {
+            if (isLegacyCmsKey(key)) return;
             if (cleaned[key] !== undefined || ALL_KEYS.indexOf(key) === -1) {
                 const value = pack[key];
                 if (value != null && String(value).trim() !== '' && cleaned[key] === undefined) {

@@ -9,6 +9,8 @@
  */
 'use strict'
 
+const publishing = require('./blog-publishing')
+const { extractImages } = require('./blog-media')
 const fs = require('fs')
 const path = require('path')
 const {
@@ -347,6 +349,7 @@ function buildArticleFooterHtml() {
 }
 
 function buildArticlePage({
+  hero, featuredImage, updated,
   title,
   description,
   canonical,
@@ -367,9 +370,10 @@ function buildArticlePage({
   const mi = maxImagePreview || 'large'
   const pageLang = lang || 'de'
   const hasInlineImage = typeof bodyHtml === 'string' && /<img\b/i.test(bodyHtml)
+  const heroUrl = hero === 'show' ? featuredImage : ogImage
   const featuredBlock =
-    ogImage && !hasInlineImage
-      ? `<figure class="prose-featured"><img src="${escapeHtml(ogImage)}" alt="${escapeHtml(title)}" loading="eager" decoding="async" width="1200" height="630"></figure>`
+    heroUrl && (hero === 'show' || (hero === 'auto' && !hasInlineImage))
+      ? `<figure class="prose-featured"><img src="${escapeHtml(heroUrl)}" alt="${escapeHtml(title)}" loading="eager" decoding="async" width="1200" height="630"></figure>`
       : ''
   const adsScript = adsClientScriptTag(ADS_CONFIG)
   const adsenseMeta = adsenseAccountMetaTag(ADS_CONFIG)
@@ -475,6 +479,7 @@ function buildArticlePage({
   <nav class="nav" aria-label="Breadcrumb"><a href="/">Home</a> · <a href="/blog/">Blog</a></nav>
   <article class="prose" itemscope itemtype="https://schema.org/BlogPosting">
     <h1 itemprop="headline">${escapeHtml(title)}</h1>
+    ${updated ? '<p><time datetime="' + updated + '">' + (pageLang === 'de' ? 'Aktualisiert am ' : 'Updated ') + updated.slice(0, 10) + '</time></p>' : ''}
     ${featuredBlock}
     ${addLazyAttributesToBodyHtml(bodyHtml)}
     ${endAdHtml || ''}
@@ -531,22 +536,12 @@ function buildArticlePage({
 </html>`
 }
 
-function hasBase64Images(html) {
-  return typeof html === 'string' && /<img\b[^>]*\bsrc\s*=\s*["']data:image\//i.test(html)
-}
-
 function rewriteRelativeImageSrcsToPublicStorage(html) {
   if (!html || typeof html !== 'string') return ''
   return html.replace(/\bsrc\s*=\s*(["'])(\/?make-080ebf84-blog-images\/[^"']+)\1/gi, (_m, q, p) => {
     const objectPath = String(p || '').replace(/^\/+/, '').replace(/^make-080ebf84-blog-images\/?/, '')
     return `src=${q}${escapeHtml(BLOG_IMAGES_PUBLIC_BASE + '/' + objectPath)}${q}`
   })
-}
-
-function stripBase64Images(html) {
-  if (!html || typeof html !== 'string') return ''
-  // Remove only <img ... src="data:image/..."> tags (keep surrounding text)
-  return html.replace(/<img\b[^>]*\bsrc\s*=\s*["']data:image\/[^"']+["'][^>]*>/gi, '')
 }
 
 function injectContextualLinksIntoBodyHtml({ bodyHtml, relatedPosts, maxLinks = 4 }) {
@@ -660,7 +655,7 @@ async function main() {
   const sitemapUrls = [`${base}/`, `${base}/blog/`, ...getStaticLegalSitemapUrls(base)]
   const impressumFooterLink = getImpressumFooterLinkHtml('../')
 
-  let removedBase64Count = 0
+  const updates = new Map()
 
   for (const summary of posts) {
     const slug = summary.slug
@@ -691,7 +686,10 @@ async function main() {
     const ogImage = String(seo.ogImage || p.featuredImage || siteSeo.ogImage || '').trim()
     const author = seo.articleAuthor || p.author || siteSeo.articleAuthor || 'Skister'
     const publishedTime = seo.articlePublishedTime || p.publishedTime || ''
+    const options = publishing.read(p.content || '')
+    if (options.updated) updates.set(slug, options.updated)
     const modifiedTime =
+      options.updated ||
       seo.articleModifiedTime ||
       p.updatedAt ||
       p.modifiedTime ||
@@ -705,14 +703,8 @@ async function main() {
     const slugDir = path.join(blogDir, slug)
     fs.mkdirSync(slugDir, { recursive: true })
 
-    let processedBodyHtml = String(p.content || '')
-    processedBodyHtml = rewriteRelativeImageSrcsToPublicStorage(processedBodyHtml)
-    if (hasBase64Images(processedBodyHtml)) {
-      // SeaDays behavior: never emit base64 images in final HTML.
-      // (Upload-to-storage pipeline can be added later; for now we strip base64 for SEO and page size.)
-      processedBodyHtml = stripBase64Images(processedBodyHtml)
-      removedBase64Count++
-    }
+    let processedBodyHtml = extractImages(rewriteRelativeImageSrcsToPublicStorage(options.html), slugDir, title)
+    processedBodyHtml = publishing.renderMaps(processedBodyHtml)
 
     const related = pickRelatedPosts({
       current: { slug, title, metaDescription: description },
@@ -760,6 +752,9 @@ async function main() {
       publishedTime,
       modifiedTime,
       maxImagePreview,
+      hero: options.hero,
+      updated: options.updated,
+      featuredImage: p.featuredImage,
       bodyHtml: processedBodyHtml,
       slug,
       lang: pageLang,
@@ -785,6 +780,8 @@ async function main() {
     sitemapUrls.push(canonical)
   }
 
+  const displayTime = p => updates.get(p.slug) || p.publishedTime
+  byNewest.sort((a, b) => (Date.parse(displayTime(b)) || 0) - (Date.parse(displayTime(a)) || 0))
   const featuredSlugs = toArrayFromSlugs(
     siteSeo.blogFeaturedSlugs || siteSeo.featuredBlogSlugs || siteSeo.featuredSlugs,
   )
@@ -829,8 +826,8 @@ async function main() {
     const title = String(p.title || p.slug || '').trim()
     const excerptRaw = String(p.metaDescription || '').trim() || stripHtml(p.content || '').slice(0, 180)
     const excerpt = excerptRaw.length > 180 ? excerptRaw.slice(0, 177).trim() + '...' : excerptRaw
-    const publishedIso = p.publishedTime ? new Date(p.publishedTime).toISOString() : ''
-    const publishedShort = p.publishedTime ? new Date(p.publishedTime).toISOString().slice(0, 10) : ''
+    const publishedIso = displayTime(p) ? new Date(displayTime(p)).toISOString() : ''
+    const publishedShort = publishedIso ? publishedIso.slice(0, 10) : ''
     const author = String(p.author || 'Skister Team')
     const slug = p.slug
     const href = blogRelPath(slug)
@@ -848,7 +845,7 @@ async function main() {
           </div>
           <div class="article-card-body">
             <div class="article-card-meta">
-              <time datetime="${escapeHtml(publishedIso)}">${escapeHtml(publishedShort || '')}</time>
+              <time datetime="${escapeHtml(publishedIso)}">${updates.has(slug) ? 'Updated ' : ''}${escapeHtml(publishedShort || '')}</time>
               <span class="dot" aria-hidden="true">·</span>
               <span>${escapeHtml(author)}</span>
             </div>
@@ -1172,7 +1169,6 @@ ${urlset}
   )
   fs.writeFileSync(path.join(OUT, 'robots.txt'), robotsBody, 'utf8')
 
-  if (removedBase64Count) console.warn('Removed base64 images from posts:', removedBase64Count)
   console.log('Wrote blog/*, sitemap.xml, robots.txt — posts:', posts.length)
   console.log(
     'Ads live in generated HTML:',

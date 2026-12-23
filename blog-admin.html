@@ -182,6 +182,7 @@
             margin-top: 0.25rem;
         }
         
+        .form-group select,
         .form-group input,
         .form-group textarea {
             padding: 0.75rem 1rem;
@@ -606,6 +607,29 @@
                     </div>
                 </div>
                 
+                <div class="form-row">
+                    <div class="form-group">
+                        <label for="hero-mode">Featured image above article</label>
+                        <select id="hero-mode" style="color-scheme:dark">
+                            <option value="auto">Auto – only when there are no body images</option>
+                            <option value="show">Always show</option>
+                            <option value="hide">Hide in article</option>
+                        </select>
+                        <small>The overview thumbnail stays the same.</small>
+                    </div>
+                    <div class="form-group">
+                        <label for="published-at">Publication date and time (local)</label>
+                        <input id="published-at" type="datetime-local">
+                        <small>Leave unchanged to retain the original date.</small>
+                    </div>
+                    <div class="form-group">
+                        <label for="updated-at">Last updated (local)</label>
+                        <input id="updated-at" type="datetime-local">
+                        <button type="button" class="btn btn-secondary btn-small" onclick="promotePost()">Move to top now</button>
+                        <small>Sorts the article list by update time. Featured picks stay separate. Clear to undo.</small>
+                    </div>
+                </div>
+
                 <!-- SEO Section -->
                 <h3 style="margin: 2rem 0 1rem; color: var(--primary-green);">SEO Settings</h3>
                 
@@ -675,6 +699,7 @@
                         <button type="button" class="editor-btn" onclick="insertImage()" title="Insert Image">
                             <i class="fa-solid fa-image"></i>
                         </button>
+                        <button type="button" class="editor-btn" onmousedown="event.preventDefault()" onclick="insertMap()" title="Insert Datawrapper map">Datawrapper map</button>
                         <button type="button" class="editor-btn" onclick="insertYouTube()" title="Insert YouTube">
                             <i class="fa-brands fa-youtube"></i>
                         </button>
@@ -747,6 +772,7 @@
         </main>
     </div>
     
+    <script src="scripts/blog-publishing.js"></script>
     <script>
         function cmsLogout() {
             sessionStorage.removeItem('landingAdminAuth');
@@ -907,9 +933,52 @@
             resetForm();
         }
         
+        const field = id => document.getElementById(id);
+        let savedUpdate = '';
+        function localTime(iso) {
+            if (!iso) return '';
+            const d = new Date(iso);
+            if (!Number.isFinite(d.getTime())) return '';
+            return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+        }
+        function dateValue(id, original) {
+            const value = field(id).value;
+            if (value === localTime(original)) return original;
+            return value ? new Date(value).toISOString() : '';
+        }
+        function promotePost() {
+            savedUpdate = new Date().toISOString();
+            field('updated-at').value = localTime(savedUpdate);
+        }
+        function loadBody(post) {
+            const options = BlogPublishing.read(post.content || '');
+            editingPublishedTime = post.publishedTime || null;
+            savedUpdate = options.updated;
+            field('slug').readOnly = true;
+            field('published-at').value = localTime(editingPublishedTime);
+            field('updated-at').value = localTime(savedUpdate);
+            field('hero-mode').value = options.hero;
+            field('content-editor').innerHTML = options.html;
+        }
+        function insertMap() {
+            const input = prompt('Paste a published Datawrapper iframe or https://datawrapper.dwcdn.net/ map URL');
+            if (!input) return;
+            const url = BlogPublishing.mapUrl(input);
+            if (!url) return alert('Please use the published Datawrapper embed URL or iframe.');
+            const editor = field('content-editor');
+            const selection = window.getSelection();
+            if (!editor.contains(selection.anchorNode)) {
+                editor.focus();
+                selection.collapse(editor, editor.childNodes.length);
+            }
+            document.execCommand('insertHTML', false, '<a href="' + url + '" data-skister-map="1">Interactive map</a>&nbsp;');
+        }
+
         // Reset form
         function resetForm() {
             document.getElementById('blog-form').reset();
+            field('slug').readOnly = false;
+            savedUpdate = '';
             document.getElementById('content-editor').innerHTML = '';
             editingSlug = null;
             editingPublishedTime = null;
@@ -941,7 +1010,7 @@
                     document.getElementById('og-site-name').value = post.ogSiteName || '';
                     document.getElementById('robots').value = post.robots || '';
                     document.getElementById('max-image-preview').value = post.maxImagePreview || 'large';
-                    document.getElementById('content-editor').innerHTML = post.content;
+                    loadBody(post);
                     document.getElementById('post-status').value = post.showOnWebsite === false ? 'draft' : 'published';
                     document.getElementById('featured-image').dispatchEvent(new Event('input'));
                     document.getElementById('editor-title').textContent = 'Edit Blog Post';
@@ -1008,7 +1077,7 @@
                     document.getElementById('og-site-name').value = post.ogSiteName || '';
                     document.getElementById('robots').value = post.robots || '';
                     document.getElementById('max-image-preview').value = post.maxImagePreview || 'large';
-                    document.getElementById('content-editor').innerHTML = post.content || '';
+                    loadBody(post);
                     showMessage('Reverted to previous version. Edit and save to keep.', 'success');
                     loadPostHistory();
                 } else showMessage(data.error || 'Revert failed', 'error');
@@ -1021,11 +1090,31 @@
             
             const selectedStatus = document.getElementById('post-status').value;
             const shouldShowOnWebsite = selectedStatus === 'published';
-            const shouldSetPublishedTime = shouldShowOnWebsite && !editingPublishedTime;
+            const publication = dateValue('published-at', editingPublishedTime) || editingPublishedTime ||
+                (shouldShowOnWebsite ? new Date().toISOString() : undefined);
+            const updated = dateValue('updated-at', savedUpdate);
+            if (Date.parse(publication) > Date.now() || Date.parse(updated) > Date.now()) {
+                return alert('Future dates are not supported.');
+            }
+            if (updated && (!publication || Date.parse(updated) < Date.parse(publication))) {
+                return alert('Choose an update time on or after publication.');
+            }
+            const mode = field('hero-mode').value;
+            if (mode === 'show' && !field('featured-image').value.trim()) return alert('Enter a featured image URL first.');
+            const editor = field('content-editor');
+            for (const img of editor.querySelectorAll('img')) {
+                const src = (img.getAttribute('src') || '').trim();
+                if (!src || /^(blob:|file:)/i.test(src) || (/^data:/i.test(src) && !/^data:image\/(png|jpeg|webp|gif);base64,/i.test(src))) {
+                    return alert('Use a public image URL or paste a PNG, JPEG, GIF or WebP file.');
+                }
+            }
+            for (const link of editor.querySelectorAll('[data-skister-map]')) {
+                if (BlogPublishing.renderMaps(link.outerHTML) === link.outerHTML) return alert('Please reinsert the edited map.');
+            }
 
             const postData = {
                 title: document.getElementById('title').value,
-                slug: document.getElementById('slug').value,
+                slug: editingSlug || field('slug').value,
                 author: document.getElementById('author').value || 'Skister Team',
                 featuredImage: document.getElementById('featured-image').value,
                 metaTitle: document.getElementById('meta-title').value,
@@ -1034,9 +1123,9 @@
                 ogSiteName: document.getElementById('og-site-name').value,
                 robots: document.getElementById('robots').value || 'index, follow',
                 maxImagePreview: document.getElementById('max-image-preview').value,
-                content: document.getElementById('content-editor').innerHTML,
+                content: BlogPublishing.write(editor.innerHTML, mode, updated),
                 showOnWebsite: shouldShowOnWebsite,
-                publishedTime: shouldSetPublishedTime ? new Date().toISOString() : (editingPublishedTime || undefined)
+                publishedTime: publication
             };
             
             try {
