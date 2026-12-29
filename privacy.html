@@ -113,7 +113,7 @@
     }
     .page-header { display: grid; gap: 0.75rem; margin-bottom: 1.75rem; }
     .page-header h1 { font-size: 2.25rem; color: var(--primary-green); }
-    #legal-page-content { display: grid; gap: 1.25rem; }
+    #legal-page-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.25rem; overflow-wrap: anywhere; }
     .legal-section {
       background: rgba(255, 255, 255, 0.03);
       border: 1px solid rgba(255, 255, 255, 0.08);
@@ -151,7 +151,13 @@
     .footer-links a:hover { color: var(--primary-green-light); }
     .footer-bottom { text-align: center; margin-top: 2.5rem; color: var(--text-gray); font-size: 0.9rem; }
     @media (max-width: 768px) {
-      main { padding-top: calc(var(--nav-offset) + 1.25rem); }
+      nav { padding: 0.85rem 1rem; }
+      main { padding: calc(var(--nav-offset) + 1.25rem) 1rem 2rem; }
+      .legal-section { padding: 1rem; }
+    }
+    @media (max-width: 375px) {
+      .logo-image { height: 1.75rem; }
+      .language-btn { padding-inline: 0.6rem; }
     }
   </style>
 </head>
@@ -208,7 +214,7 @@
 <section class="legal-section legal-section--info"><h3>7. Weitergabe</h3><p>Wir verkaufen deine personenbezogenen Daten nicht.</p><ul><li>Ausrüstungs- und Aktivitätsdetails sind innerhalb deines privaten Netzwerks sichtbar.</li><li>Offenlegung bei gesetzlicher Pflicht oder zum Schutz vor Missbrauch.</li></ul></section>
 <section class="legal-section"><h3>8. Deine Rechte (DSGVO)</h3><p>Kontakt: <a href="mailto:privacy@skister.app" style="color: var(--primary-green); text-decoration: none;">privacy@skister.app</a></p><ul><li>Auskunft, Berichtigung, Löschung, Einschränkung, Datenübertragbarkeit und Widerspruch, soweit anwendbar.</li></ul></section>
 <section class="legal-section"><h3>9. Kinder</h3><p>Skister richtet sich nicht an Nutzer unter 16 Jahren. Bei entsprechenden Hinweisen: <a href="mailto:privacy@skister.app" style="color: var(--primary-green); text-decoration: none;">privacy@skister.app</a></p></section>
-<section class="legal-section"><h3>Werbung (Free-Plan)</h3><p>Die kostenlose App kann nicht personalisierte Anzeigen von Google AdMob zeigen. Google kann IP-Adresse und ungefähren Standort, Gerätekennungen, Anzeigeninteraktionen und Diagnosedaten für Werbung, Analyse und Betrugsprävention verarbeiten. Mit deiner Erlaubnis kann Google deine Gerätekennung verwenden, um die Wirkung von Werbung in Apps und auf Websites anderer Unternehmen zu messen. Wenn du Tracking auf iOS ablehnst, bleiben Anzeigen deaktiviert. Unter Einstellungen → Datenschutz kannst du Anzeigen pausieren und verfügbare Google-Optionen ändern oder deine Einwilligung widerrufen. Premium und Founder Lifetime sind werbefrei. Google AdSense bleibt im Blog deaktiviert.</p><p>Wir verkaufen deine personenbezogenen Daten nicht. Verkäufer stehen in ads.txt / app-ads.txt. Die Ablehnung optionaler Einwilligungen beeinträchtigt die Kernfunktionen nicht.</p></section>
+<section class="legal-section"><h3>Werbung in der Skister-App</h3><p>In Version 1.0.26 können im Free-Tarif Banner und bildschirmfüllende Anzeigen von Google AdMob erscheinen. Skister fordert ausschließlich nicht personalisierte Anzeigen an. Für Konten mit Premium oder Founder Lifetime fordern wir keine Werbung an.</p><p>Auch bei nicht personalisierter Werbung können personenbezogene Daten verarbeitet werden. Google kann deine IP-Adresse, den daraus abgeleiteten ungefähren Standort, Geräte- und App-Kennungen, Interaktionen mit Anzeigen und der App sowie Diagnosedaten verarbeiten. Diese Informationen können dazu dienen, Anzeigen auszuliefern, ihre Häufigkeit zu begrenzen, ihre Leistung zu messen und Betrug zu verhindern. Welche Daten verwendet werden, hängt von deinem Gerät, deinen Berechtigungen und deinen Datenschutzeinstellungen ab. Mit deiner Erlaubnis kann Google deine Gerätekennung verwenden, um die Wirkung von Werbung in Apps und auf Websites anderer Unternehmen zu messen.</p><p>Unter Einstellungen → Datenschutz kannst du Anzeigen pausieren. Unter iOS zeigt Skister nur dann Werbung an, wenn du Tracking in der Abfrage von Apple erlaubst. Du kannst diese Berechtigung unter Einstellungen → Datenschutz &amp; Sicherheit → Tracking ändern. Soweit verfügbar, kannst du in den Datenschutzoptionen der App deine Auswahl ändern, deine Einwilligung widerrufen oder dem Verkauf oder der Weitergabe personenbezogener Daten nach den geltenden Gesetzen einzelner US-Bundesstaaten widersprechen. Auch ohne optionale Berechtigungen bleiben die Kernfunktionen von Skister verfügbar. Wir verkaufen deine personenbezogenen Daten nicht.</p><p>Auf der Website kann Google AdSense auf Inhaltsseiten erscheinen, wenn Werbung aktiviert ist. Google AdSense bleibt im Blog deaktiviert. Verkäufer stehen in ads.txt / app-ads.txt. Die Ablehnung optionaler Einwilligungen beeinträchtigt die Kernfunktionen nicht.</p></section>
 <section class="legal-section"><h3>10. Kontakt</h3><p>Datenschutz: <a href="mailto:privacy@skister.app" style="color: var(--primary-green); text-decoration: none;">privacy@skister.app</a></p><p>Support: <a href="mailto:support@skister.app" style="color: var(--primary-green); text-decoration: none;">support@skister.app</a></p></section>
     </div>
   </main>
@@ -368,7 +374,8 @@
       if (translations[lang] && translations[lang][titleKey]) {
         document.title = 'Skister — ' + translations[lang][titleKey].replace(/<[^>]+>/g, '')
       }
-      if (window.SkisterLegalPageShell) SkisterLegalPageShell.toggleLanguageDropdown()
+      document.getElementById('language-dropdown').classList.remove('active')
+      document.getElementById('language-btn').setAttribute('aria-expanded', 'false')
       var toggle = document.getElementById('nav-menu-toggle')
       if (toggle && translations[lang]) {
         toggle.setAttribute('data-label-closed', translations[lang]['nav.menuOpen'] || 'Open menu')
