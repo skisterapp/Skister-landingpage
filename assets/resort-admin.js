@@ -1,14 +1,176 @@
 (function () {
   const SUPABASE_URL = 'https://ayomhapkzckbhgwxenwr.supabase.co'
   const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImF5b21oYXBremNrYmhnd3hlbndyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzE2MDU5NzEsImV4cCI6MjA4NzE4MTk3MX0.z5ZOt2q6wG75jgr2qM9cSguDAwrq9scwt6YzRlXuKO8'
+  const $ = sel => document.querySelector(sel)
+  const guidance = 'Secure sign-in is unavailable. Use an up-to-date browser over HTTPS, allow site data and reload this page.'
+  const remoteWarning = 'Server sign-out could not be confirmed. Other sessions may still be active.'
+  const localWarning = 'Local sign-out could not be confirmed. Clear site data before sharing this browser.'
+  // Check before constructing the controller or restoring any saved session.
+  // BroadcastChannel is optional. Storage events still invalidate the view.
+  function supported() {
+    try {
+      return window.isSecureContext && typeof window.supabase?.createClient === 'function' &&
+        typeof navigator.locks?.request === 'function' && typeof window.crypto?.randomUUID === 'function' &&
+        typeof window.AbortController === 'function' && typeof window.AbortSignal?.timeout === 'function' &&
+        typeof window.AbortSignal?.prototype?.throwIfAborted === 'function' &&
+        [window.fetch, window.atob, window.URL, window.URLSearchParams, window.DOMException,
+          window.Headers, window.Request, window.Response, Element.prototype.replaceChildren,
+          Array.prototype.at].every(api => typeof api === 'function')
+    } catch { return false }
+  }
+  if (!supported()) {
+    loginMessage(guidance)
+    return
+  }
+  let authReady = false
+
   const EDGE = SUPABASE_URL + '/functions/v1/make-server-080ebf84'
 
-  let supa = window.supabase ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null
+  // Share the normal CMS session, never the SDK's in-flight writes. A local
+  // generation is an AbortSignal. Across tabs a password login has a unique
+  // ticket and a signed-in session has the stable (sub, session_id) pair.
+  const authKey = 'sb-' + new URL(SUPABASE_URL).hostname.split('.')[0] + '-auth-token'
+  const logoutKey = authKey + '-cms-logout'
+  const loginKey = authKey + '-cms-login'
+  const credentialKeys = [authKey, authKey + '-user', authKey + '-code-verifier']
+  const logoutWarning = 'Signed out locally. ' + remoteWarning
+  const expired = 'Session expired. Sign in again.'
+  const changed = () => new DOMException('Session changed', 'AbortError')
+  const commit = fn => navigator.locks.request(authKey + '-cms-write', fn)
+  let requests = new AbortController()
+  let active = null
+  let pending = null
+  let renewal, expiry
+
+  // Decode only for cache coherence. Edge validates the JWT and CMS role.
+  function identify(session) {
+    try {
+      const encoded = session.access_token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
+      const { sub, session_id: sid, exp } = JSON.parse(atob(encoded))
+      if (!sub || sub !== session.user.id || typeof sid !== 'string' || !sid ||
+          !Number.isSafeInteger(exp) || !session.refresh_token) return null
+      return { id: JSON.stringify([sub, sid]), sid, expires: exp * 1000, session }
+    } catch { return null }
+  }
+
+  function savedSession() {
+    const raw = localStorage.getItem(authKey)
+    try { return identify(JSON.parse(raw)) } catch { return null }
+  }
+
+  // Existing unscoped logout markers still apply. New markers belong only to
+  // the departing session, including for a new login by the same reviewer.
+  function logoutMarker(value) {
+    const marker = localStorage.getItem(logoutKey)
+    if (value && marker?.startsWith('end:') && !marker.startsWith('end:' + value.sid + ':')) return null
+    return marker
+  }
+
+  function stored() {
+    try {
+      const value = savedSession()
+      if (!value || logoutMarker(value) || sessionStorage.getItem(logoutKey) === value.sid) return null
+      return value
+    } catch { return null }
+  }
+
+  function forgetSession() {
+    for (const key of credentialKeys) localStorage.removeItem(key)
+  }
+
+  // Auth runs in memory per operation. No delayed SDK save, remove, retry or
+  // broadcast can publish a result to the next administrator's storage.
+  async function withAuth(operation) {
+    const { auth } = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false,
+        storageKey: authKey + '-' + crypto.randomUUID() },
+      global: { fetch: (url, opts) => fetch(url, { ...opts, signal: AbortSignal.timeout(12000) }) },
+    })
+    try { return await operation(auth) } finally { await auth.dispose?.() }
+  }
+
+  function expire(value) {
+    // Drop only the rejected credentials. A newer rotation or login wins.
+    clearDashboard()
+    loginMessage(expired)
+    return commit(() => {
+      if (stored()?.session.access_token === value.session.access_token) forgetSession()
+    })
+  }
+
+  function current(owner, allowExpired = false) {
+    if (!owner || active !== owner || owner.signal.aborted) throw changed()
+    const value = stored()
+    if (value?.id !== owner.id) {
+      clearDashboard()
+      loginMessage('Session changed. Sign in again.')
+      throw changed()
+    }
+    if (!allowExpired && value.expires <= Date.now()) {
+      expire(value).catch(() => {})
+      throw changed()
+    }
+    return value
+  }
+
+  function renew(owner) {
+    refresh(owner).catch(() => {
+      if (active === owner) {
+        clearDashboard()
+        loginMessage('Could not renew this session. Sign in again.')
+      }
+    })
+  }
+
+  function schedule(owner) {
+    const value = current(owner)
+    clearTimeout(renewal)
+    clearTimeout(expiry)
+    const remaining = value.expires - Date.now()
+    if (owner.retryAt && remaining > 60000) owner.retryAt = 0
+    renewal = setTimeout(() => renew(owner), Math.max(1000, remaining - 60000, (owner.retryAt || 0) - Date.now()))
+    expiry = setTimeout(reconcile, remaining + 1)
+  }
+
+  // Serialize rotations per session, independently of password login/logout.
+  // Never hold the shared write lock while waiting for Auth.
+  async function refresh(owner) {
+    return navigator.locks.request(authKey + '-refresh-' + owner.id, async () => {
+      const previous = current(owner, !cmsRole)
+      if (previous.expires > Date.now() + 60000) return schedule(owner)
+      let next
+      try {
+        const { data, error } = await withAuth(auth => auth.refreshSession({
+          refresh_token: previous.session.refresh_token,
+        }))
+        if (error) throw error
+        next = identify(data.session)
+      } catch (error) {
+        if (!error.status || error.status >= 500 || error.status === 429) {
+          owner.retryAt = Date.now() + 10000
+          schedule(owner)
+          return
+        }
+      }
+      await commit(() => {
+        const latest = current(owner, !cmsRole)
+        if (latest.session.refresh_token !== previous.session.refresh_token) return schedule(owner)
+        if (next?.id !== owner.id || next.expires <= Date.now()) {
+          forgetSession()
+          clearDashboard()
+          loginMessage(expired)
+          throw changed()
+        }
+        localStorage.setItem(authKey, JSON.stringify(next.session))
+        schedule(owner)
+      })
+    })
+  }
+
   let cmsRole = null
   let currentPage = 'dashboard'
   let chartInstances = []
 
-  const $ = (sel) => document.querySelector(sel)
   const content = $('#content')
   const pageTitle = $('#page-title')
   const topbarActions = $('#topbar-actions')
@@ -26,15 +188,19 @@
   }
 
   async function api(path, opts) {
-    if (!supa) throw new Error('Supabase not loaded')
-    const { data: { session } } = await supa.auth.getSession()
-    if (!session?.access_token) throw new Error('No session. Sign in again.')
+    const owner = active
+    const { session } = current(owner)
     const headers = Object.assign({ Authorization: 'Bearer ' + session.access_token, apikey: SUPABASE_ANON_KEY }, opts?.headers || {})
-    const res = await fetch(EDGE + path, Object.assign({}, opts, { headers }))
+    const res = await fetch(EDGE + path, Object.assign({}, opts, { headers, signal: owner.signal, cache: 'no-store' }))
     const text = await res.text()
+    const latest = current(owner)
+    if (res.status === 401 && latest.session.access_token === session.access_token) {
+      await expire(latest)
+      throw changed()
+    }
     let json = {}
     try { json = text ? JSON.parse(text) : {} } catch { throw new Error('Invalid server response') }
-    if (!res.ok) throw new Error(json.error || res.statusText || 'Request failed')
+    if (!res.ok) throw Object.assign(new Error(json.error || res.statusText || 'Request failed'), { status: res.status })
     return json
   }
 
@@ -54,6 +220,9 @@
   }
 
   function switchPage(page) {
+    if (!active || cmsRole !== 'admin') return
+    try { current(active) } catch { return }
+    if (currentPage === 'reports') content.replaceChildren()
     currentPage = page
     document.querySelectorAll('.nav-link[data-page]').forEach((el) => {
       el.classList.toggle('active', el.getAttribute('data-page') === page)
@@ -71,6 +240,7 @@
       clubs: 'Ski Clubs',
       events: 'Ski Network Events',
       moderation: 'Moderation',
+      reports: 'Report inbox',
       settings: 'Settings',
       editor: 'Ski Resort Editor',
     }
@@ -89,48 +259,224 @@
     else if (page === 'clubs') renderClubs()
     else if (page === 'events') renderEvents()
     else if (page === 'moderation') renderModeration()
+    else if (page === 'reports') mountReportInbox(content, api, esc)
     else if (page === 'settings') renderSettings()
   }
 
-  async function afterLogin() {
+  function loginMessage(message, info = false) {
+    const box = $('#login-error')
+    box.setAttribute('role', info ? 'status' : 'alert')
+    box.className = info ? 'sub' : 'login-error' + (message ? ' show' : '')
+    box.textContent = message
+  }
+
+  function clearDashboard() {
+    requests.abort()
+    requests = new AbortController()
+    cmsRole = null
+    active = pending = null
+    clearTimeout(renewal)
+    clearTimeout(expiry)
+    $('#login-email').value = ''
+    $('#login-password').value = ''
+    $('#login-btn').disabled = !authReady
+    destroyCharts()
+    resortsState = { q: '', sort: 'name', page: 1 }
+    for (const el of [content, topbarActions, pageTitle, $('#user-bar'), $('#toast'),
+      $('#modal-title'), $('#modal-body'), $('#modal-footer')]) el.replaceChildren()
+    $('#modal').classList.add('hidden')
+    $('#toast').classList.add('hidden')
+    showLogin()
+  }
+
+  // Only logout may fall back on lock denial. Never retry a callback that
+  // already ran, or bypass the lock for login, refresh or an evidence write.
+  async function logoutWrite(action) {
+    let entered = false
+    try {
+      return await commit(() => {
+        entered = true
+        return action()
+      })
+    } catch (error) {
+      if (entered) throw error
+      return action()
+    }
+  }
+
+  async function logout(reason = '') {
+    if (!active) return
+    const owner = active
+    clearDashboard()
+    const { signal } = requests
+    $('#login-btn').disabled = true
+    const marker = 'end:' + owner.sid + ':' + crypto.randomUUID()
+    const blockTab = () => {
+      try {
+        sessionStorage.setItem(logoutKey, owner.sid)
+        return sessionStorage.getItem(logoutKey) === owner.sid
+      } catch { return false }
+    }
+    let token
+    const endLocalSession = () => {
+      // Only cleanup may read the shared credential without the tab's
+      // restoration check. Verify the departing identity inside the write
+      // lock (or its synchronous fallback), including after a delayed denial.
+      try {
+        if (savedSession()?.id !== owner.id) return 'replaced'
+        try { localStorage.setItem(logoutKey, marker) } catch { /* still try removal */ }
+        const prior = savedSession()
+        if (prior?.id !== owner.id) return 'replaced'
+        token = prior.session.access_token
+        forgetSession()
+        const remaining = savedSession()
+        if (remaining && remaining.id !== owner.id) return 'replaced'
+        if (credentialKeys.every(key => localStorage.getItem(key) === null)) return 'cleared'
+      } catch { /* try the independent tab barrier */ }
+      return blockTab() ? 'blocked' : 'unconfirmed'
+    }
+    window.addEventListener('pagehide', endLocalSession, { once: true })
+    try {
+      const local = await logoutWrite(endLocalSession)
+      if (signal.aborted) return
+      if (local === 'replaced') {
+        loginMessage('The session changed. Server sign-out was not requested.')
+        return
+      }
+      const cleared = local === 'cleared'
+      const warning = localWarning + (local === 'unconfirmed' ? ' This session may return on reload.' : '')
+      const prefix = (reason ? reason + ' ' : '') + (cleared ? 'Signed out locally.' : warning)
+      if (!token) {
+        loginMessage(prefix + ' Server sign-out was not requested because the session could not be verified.')
+        return
+      }
+      loginMessage(prefix + ' Requesting server sign-out…', cleared && !reason)
+      // Use the departing user's JWT. The high-level signOut helper treats
+      // some 401/403/404 responses as successful local removal.
+      let confirmed = false
+      try {
+        const { error } = await withAuth(auth => auth.admin.signOut(token, 'global'))
+        confirmed = !error
+      } catch { /* report unconfirmed revocation */ }
+      if (signal.aborted) return
+      // Failure to store the receipt cannot undo a verified HTTP outcome.
+      if (confirmed && cleared) {
+        try {
+          await logoutWrite(() => {
+            if (!signal.aborted && localStorage.getItem(logoutKey) === marker && !savedSession()) {
+              localStorage.setItem(logoutKey, marker + ':confirmed')
+            }
+          })
+        } catch {
+          // A receipt applies only to this logout. Leave the barrier intact.
+          try { sessionStorage.setItem(logoutKey + '-receipt', marker) } catch { /* no durable receipt */ }
+        }
+      }
+      if (!signal.aborted) {
+        loginMessage(prefix + ' ' + (confirmed ? 'Server sign-out succeeded.' : remoteWarning),
+          cleared && confirmed && !reason)
+      }
+    } catch {
+      if (!signal.aborted) {
+        blockTab()
+        loginMessage(localWarning + ' ' + remoteWarning)
+      }
+    } finally {
+      window.removeEventListener('pagehide', endLocalSession)
+      if (!signal.aborted) $('#login-btn').disabled = !authReady
+    }
+  }
+
+  async function activate(value, signal) {
+    signal.throwIfAborted()
+    const owner = { id: value.id, sid: value.sid, signal }
+    active = owner
+    if (value.expires <= Date.now() + 60000) await refresh(owner)
+    schedule(owner)
     const me = await api('/landing-cms/me')
-    if (me.role !== 'admin') {
-      const err = $('#login-error')
-      err.textContent = 'Admin access required. Add your user id to LANDING_CMS_BOOTSTRAP_ADMIN_IDS in Supabase Edge secrets.'
-      err.classList.add('show')
-      await supa.auth.signOut()
+    const { session } = current(owner)
+    if (me.userId !== session.user.id || me.role !== 'admin') {
+      await logout('Admin access required.')
       return
     }
     cmsRole = me.role
     $('#user-bar').textContent = me.email || me.userId
     showApp()
-    switchPage('dashboard')
+    switchPage(location.hash === '#reports' ? 'reports' : 'dashboard')
+  }
+
+  function ownsLogin(ticket) {
+    return pending === ticket && localStorage.getItem(loginKey) === ticket.key &&
+      localStorage.getItem(logoutKey) === ticket.marker && stored()?.id === ticket.before
   }
 
   $('#login-form')?.addEventListener('submit', async (e) => {
     e.preventDefault()
     const btn = $('#login-btn')
-    const err = $('#login-error')
-    err.classList.remove('show')
+    if (btn.disabled || !authReady) return
+    const email = $('#login-email').value.trim()
+    const password = $('#login-password').value
+    clearDashboard()
+    const { signal } = requests
+    loginMessage('')
     btn.disabled = true
     try {
-      const email = $('#login-email').value.trim()
-      const password = $('#login-password').value
-      const { error } = await supa.auth.signInWithPassword({ email, password })
+      const ticket = { key: crypto.randomUUID(), marker: localStorage.getItem(logoutKey), before: stored()?.id }
+      await commit(() => {
+        signal.throwIfAborted()
+        if (ticket.marker !== localStorage.getItem(logoutKey) || ticket.before !== stored()?.id) throw changed()
+        pending = ticket
+        localStorage.setItem(loginKey, ticket.key)
+      })
+      const { data, error } = await withAuth(auth => auth.signInWithPassword({ email, password }))
+      signal.throwIfAborted()
       if (error) throw error
-      await afterLogin()
+      const value = identify(data.session)
+      if (!value || value.expires <= Date.now()) throw new Error('Invalid session. Sign in again.')
+      await commit(() => {
+        if (!ownsLogin(ticket)) throw changed()
+        localStorage.setItem(authKey, JSON.stringify(value.session))
+        localStorage.removeItem(logoutKey)
+        pending = null
+      })
+      await activate(value, signal)
     } catch (ex) {
-      err.textContent = ex.message || 'Sign in failed'
-      err.classList.add('show')
+      if (!signal.aborted) {
+        clearDashboard()
+        if (ex.name === 'AuthApiError') loginMessage(ex.message)
+        else if (ex.name === 'AbortError') loginMessage('Session changed. Sign in again.')
+        else if (ex.name === 'SecurityError' || !supported()) {
+          authReady = false
+          loginMessage(guidance)
+        } else loginMessage('Could not sign in. Check your connection and try again.')
+      }
+    } finally {
+      if (!signal.aborted) btn.disabled = !authReady
     }
-    btn.disabled = false
   })
 
-  $('#logout-btn')?.addEventListener('click', async () => {
-    await supa.auth.signOut()
-    cmsRole = null
-    showLogin()
+  // Always re-read storage, including nonempty replacements. Delayed events
+  // are hints, never authorization. This path does not need BroadcastChannel.
+  function reconcile() {
+    try {
+      if (pending && !ownsLogin(pending)) clearDashboard()
+      if (active) schedule(active)
+    } catch { clearDashboard() }
+  }
+  window.addEventListener('storage', event => {
+    if (!authReady) return
+    if (!active && !pending && (event.key === null || (event.key === logoutKey && event.newValue))) {
+      clearDashboard()
+    }
+    if ([authKey, logoutKey, loginKey, null].includes(event.key)) reconcile()
   })
+  window.addEventListener('focus', reconcile)
+  document.addEventListener('visibilitychange', reconcile)
+  window.addEventListener('pagehide', clearDashboard)
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) init()
+  })
+  $('#logout-btn')?.addEventListener('click', () => logout())
 
   document.querySelectorAll('.nav-link[data-page]').forEach((btn) => {
     btn.addEventListener('click', () => switchPage(btn.getAttribute('data-page')))
@@ -205,6 +551,7 @@
         }))
       }
     } catch (err) {
+      if (err.name === 'AbortError') return
       content.innerHTML = '<div class="card"><div class="card-body">' + esc(err.message) + '</div></div>'
     }
   }
@@ -276,6 +623,7 @@
       $('#prev-page')?.addEventListener('click', () => { resortsState.page--; loadResortsTable() })
       $('#next-page')?.addEventListener('click', () => { resortsState.page++; loadResortsTable() })
     } catch (err) {
+      if (err.name === 'AbortError') return
       wrap.innerHTML = '<p class="badge badge-rejected">' + esc(err.message) + '</p>'
     }
   }
@@ -356,6 +704,7 @@
     nameInput?.addEventListener('input', () => {
       clearTimeout(dupTimer)
       dupTimer = setTimeout(async () => {
+        if (!nameInput.isConnected) return
         const name = nameInput.value.trim()
         if (name.length < 2) return
         try {
@@ -379,6 +728,7 @@
         if (!files?.length || !id) return
         for (const file of files) {
           const b64 = await fileToBase64(file)
+          if (!input.isConnected) return
           await api('/ski-resorts/admin/upload-image', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -415,6 +765,7 @@
         toast('Resort saved — live in mobile app on next refresh')
         switchPage('resorts')
       } catch (err) {
+        if (err.name === 'AbortError') return
         toast(err.message, true)
       }
     })
@@ -428,6 +779,7 @@
       toast('Resorts merged')
       switchPage('resorts')
     } catch (err) {
+      if (err.name === 'AbortError') return
       toast(err.message, true)
     }
   }
@@ -468,11 +820,13 @@
       content.querySelectorAll('[data-reject]').forEach((btn) => btn.addEventListener('click', () => handleReject(btn.getAttribute('data-reject'))))
       content.querySelectorAll('[data-delete]').forEach((btn) => btn.addEventListener('click', () => handleDeleteRequest(btn.getAttribute('data-delete'))))
     } catch (err) {
+      if (err.name === 'AbortError') return
       content.innerHTML = '<div class="card"><div class="card-body">' + esc(err.message) + '</div></div>'
     }
   }
 
   async function handleApprove(requestId) {
+    const owner = active
     const row = await api('/ski-resorts/admin/pending?status=pending').then((d) => (d.requests || []).find((r) => r.id === requestId))
     if (!row) return
     let dupHtml = ''
@@ -483,6 +837,7 @@
       }
     } catch (_) { /* ignore */ }
 
+    try { current(owner) } catch { return }
     openModal('Approve request', `
       ${dupHtml}
       <div class="form-group"><label>Mode</label><select id="approve-mode">
@@ -516,6 +871,7 @@
         toast('Request approved')
         renderPending()
       } catch (err) {
+        if (err.name === 'AbortError') return
         toast(err.message, true)
       }
     })
@@ -533,6 +889,7 @@
       toast('Request rejected')
       renderPending()
     } catch (err) {
+      if (err.name === 'AbortError') return
       toast(err.message, true)
     }
   }
@@ -544,6 +901,7 @@
       toast('Deleted')
       renderPending()
     } catch (err) {
+      if (err.name === 'AbortError') return
       toast(err.message, true)
     }
   }
@@ -561,6 +919,7 @@
           return `<tr><td>${esc(r.name)}</td><td>${esc(r.slug)}</td><td>${esc(r.region_id)}</td></tr>`
         }).join('')}</tbody></table></div></div>`
     } catch (err) {
+      if (err.name === 'AbortError') return
       content.innerHTML = '<div class="card"><div class="card-body">' + esc(err.message) + '</div></div>'
     }
   }
@@ -578,7 +937,9 @@
     $('#import-file').addEventListener('change', async (e) => {
       const file = e.target.files?.[0]
       if (!file) return
+      const input = e.target
       const text = await file.text()
+      if (!input.isConnected) return
       parsedRows = file.name.endsWith('.csv') ? parseCsv(text) : JSON.parse(text)
       if (!Array.isArray(parsedRows)) parsedRows = parsedRows.resorts || []
       const preview = await api('/ski-resorts/admin/import/preview', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rows: parsedRows }) })
@@ -592,6 +953,7 @@
         $('#import-report').textContent = JSON.stringify(report.report, null, 2)
         toast('Import complete')
       } catch (err) {
+        if (err.name === 'AbortError') return
         toast(err.message, true)
       }
     })
@@ -610,12 +972,14 @@
   }
 
   async function renderAnalytics() {
+    const owner = active
     content.innerHTML = '<div class="loading">Loading analytics…</div>'
     try {
       const [homeData, platformData] = await Promise.all([
         api('/ski-resorts/admin/analytics/home-resorts'),
         api('/ski-resorts/admin/analytics/platform').catch(() => null),
       ])
+      current(owner)
       const rows = homeData.topHomeResorts || []
       const platform = platformData?.stats
       content.innerHTML = `
@@ -630,6 +994,7 @@
         <table><thead><tr><th>Resort</th><th>Users</th><th>Searches</th></tr></thead>
         <tbody>${rows.map((r) => `<tr><td>${esc(r.official_name)}</td><td>${r.home_selection_count ?? 0}</td><td>${r.search_hit_count ?? 0}</td></tr>`).join('')}</tbody></table></div></div>`
     } catch (err) {
+      if (err.name === 'AbortError') return
       content.innerHTML = '<div class="card"><div class="card-body">' + esc(err.message) + '</div></div>'
     }
   }
@@ -646,6 +1011,7 @@
           return `<tr><td>${esc(r.name)}</td><td>${esc(resort?.official_name || r.resort_id)}</td><td>${r.member_count ?? 0}</td><td>${esc(r.slug)}</td></tr>`
         }).join('')}</tbody></table>` : '<p style="color:var(--text-muted)">No communities yet.</p>'}</div></div>`
     } catch (err) {
+      if (err.name === 'AbortError') return
       content.innerHTML = '<div class="card"><div class="card-body">' + esc(err.message) + '</div></div>'
     }
   }
@@ -660,6 +1026,7 @@
         <tbody>${rows.map((r) => `<tr><td>${esc(r.name)}</td><td>${esc(r.ski_resorts?.official_name || '')}</td><td>${r.member_count ?? 0}</td><td>${r.is_verified ? 'Yes' : 'No'}</td><td>${r.is_featured ? 'Yes' : 'No'}</td></tr>`).join('')}</tbody></table>` : '<p style="color:var(--text-muted)">No clubs yet.</p>'}
       </div></div>`
     } catch (err) {
+      if (err.name === 'AbortError') return
       content.innerHTML = '<div class="card"><div class="card-body">' + esc(err.message) + '</div></div>'
     }
   }
@@ -674,6 +1041,7 @@
         <tbody>${rows.map((r) => `<tr><td>${esc(r.title)}</td><td>${esc(r.ski_resorts?.official_name || '')}</td><td>${esc(r.event_type)}</td><td>${esc(new Date(r.starts_at).toLocaleString())}</td><td>${r.attendee_count ?? 0}</td></tr>`).join('')}</tbody></table>` : '<p style="color:var(--text-muted)">No events yet.</p>'}
       </div></div>`
     } catch (err) {
+      if (err.name === 'AbortError') return
       content.innerHTML = '<div class="card"><div class="card-body">' + esc(err.message) + '</div></div>'
     }
   }
@@ -720,6 +1088,7 @@
         })
       })
     } catch (err) {
+      if (err.name === 'AbortError') return
       content.innerHTML = '<div class="card"><div class="card-body">' + esc(err.message) + '</div></div>'
     }
   }
@@ -733,22 +1102,45 @@
   }
 
   async function init() {
-    if (!supa) {
-      $('#login-error').textContent = 'Supabase client failed to load.'
-      $('#login-error').classList.add('show')
-      return
-    }
-    const { data: { session } } = await supa.auth.getSession()
-    if (session) {
-      try {
-        await afterLogin()
-      } catch (err) {
-        showLogin()
-        $('#login-error').textContent = err.message
-        $('#login-error').classList.add('show')
+    authReady = false
+    clearDashboard()
+    const { signal } = requests
+    try {
+      // An exposed Web Locks API can still reject requests. Check actual
+      // access, including storage read/write, before restoring or signing in.
+      const ready = await commit(() => {
+        const probe = authKey + '-check-' + crypto.randomUUID()
+        for (const storage of [localStorage, sessionStorage]) {
+          storage.setItem(probe, '1')
+          const ok = storage.getItem(probe) === '1'
+          storage.removeItem(probe)
+          if (!ok || storage.getItem(probe) !== null) return false
+        }
+        return true
+      })
+      if (signal.aborted) return
+      if (!ready) return loginMessage(guidance)
+      const value = savedSession()
+      const marker = logoutMarker(value)
+      authReady = true
+      if (value && (marker || sessionStorage.getItem(logoutKey) === value.sid)) {
+        loginMessage(localWarning)
+        return
       }
-    } else {
-      showLogin()
+      if (marker !== null) {
+        const confirmed = marker === 'confirmed' || marker.endsWith(':confirmed') ||
+          sessionStorage.getItem(logoutKey + '-receipt') === marker
+        if (!confirmed) loginMessage(logoutWarning)
+        return
+      }
+      if (value) await activate(value, signal)
+    } catch {
+      if (!signal.aborted) {
+        clearDashboard()
+        loginMessage(authReady ? 'Could not restore this session. Sign in again.' : guidance)
+      }
+    } finally {
+      if (!signal.aborted) $('#login-btn').disabled = !authReady
     }
   }
 
